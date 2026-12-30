@@ -13,7 +13,8 @@ use crate::format::{
 use crate::index::{AudioMatchReason, AudioSample, AudioScreenResult};
 use decontam_core::{
     binary_search_sha256, dot_product_le_f32, l2_normalize, read_le_u32, sha256_bytes,
-    DecontamError, MappedContainer, MmapIndexReader, Result, VectorMatch,
+    validate_label_id_section, DecontamError, DecontamScreener, MappedContainer, MmapIndexReader,
+    Result, VectorMatch,
 };
 use decontam_text::{Document, ScreenOptions, TextDecontamIndex};
 
@@ -87,18 +88,7 @@ impl AdecnReader {
             ("exact_labels", &ranges.exact_labels),
             ("vector_labels", &ranges.vector_labels),
         ] {
-            let sec = &bytes[range.clone()];
-            for i in 0..(sec.len() / 4) {
-                let lid = read_le_u32(sec, i) as usize;
-                if lid >= num_labels {
-                    return Err(DecontamError::InvalidIndex {
-                        path: path_ref.to_path_buf(),
-                        reason: format!(
-                            "{sec_name}[{i}] label_id {lid} out of bounds (labels.len() = {num_labels})"
-                        ),
-                    });
-                }
-            }
+            validate_label_id_section(bytes, range, sec_name, num_labels, path_ref)?;
         }
 
         // Parse and validate clip descriptors + build 16-bit half-band inverted tables
@@ -442,6 +432,15 @@ impl MmapAudioIndex {
 
     pub fn screen_batch(&self, samples: &[AudioSample]) -> Result<Vec<AudioScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
+    }
+}
+
+impl DecontamScreener for MmapAudioIndex {
+    type Sample = AudioSample;
+    type Outcome = AudioScreenResult;
+
+    fn screen_sample(&self, sample: &AudioSample) -> Result<AudioScreenResult> {
+        self.screen(sample)
     }
 }
 

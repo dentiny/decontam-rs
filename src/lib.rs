@@ -7,7 +7,10 @@
 pub use decontam_audio as audio;
 pub use decontam_core as core;
 pub use decontam_core::error;
-pub use decontam_core::{DecontamError, Result};
+pub use decontam_core::{
+    annotate_monotonic, DecontamError, DecontamScreener, IndexFormat, MmapIndexReader, Result,
+    RowAnnotation, ScreeningOutcome,
+};
 pub use decontam_norm as norm;
 pub use decontam_text as text;
 pub use decontam_video as video;

@@ -1,16 +1,11 @@
 use std::io::Write;
 use std::path::Path;
 
-use decontam_core::{write_atomic_container, DecontamError, Result};
+use decontam_core::{
+    write_atomic_container, write_exact_sha256_section, DecontamError, ExactSha256Entry, Result,
+};
 
 use crate::format::{AudioFormat, AudioIndexHeader, AudioIndexMetadata};
-
-/// One sorted exact SHA-256 entry paired with its interned label ID.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ExactWriteEntry {
-    pub digest: [u8; 32],
-    pub label_id: u32,
-}
 
 /// One acoustic clip's frame slice paired with its interned label ID.
 #[derive(Debug, Clone, Copy)]
@@ -23,7 +18,7 @@ pub(crate) struct ClipWriteEntry<'a> {
 pub(crate) struct AudioWritePayload<'a> {
     pub embedding_dim: u32,
     pub eval_audio_count: u64,
-    pub exact_sorted: &'a [ExactWriteEntry],
+    pub exact_sorted: &'a [ExactSha256Entry],
     pub clips: &'a [ClipWriteEntry<'a>],
     pub vector_data: &'a [f32],
     pub vector_label_ids: &'a [u32],
@@ -55,12 +50,7 @@ pub(crate) fn write_adecn_file(path: &Path, payload: AudioWritePayload<'_>) -> R
     };
 
     write_atomic_container::<AudioFormat>(path, &header, &metadata, |w| {
-        for entry in payload.exact_sorted {
-            w.write_all(&entry.digest)?;
-        }
-        for entry in payload.exact_sorted {
-            w.write_all(&entry.label_id.to_le_bytes())?;
-        }
+        write_exact_sha256_section(w, payload.exact_sorted)?;
         let mut cur_offset = 0u64;
         for clip in payload.clips {
             let len = clip.fingerprints.len() as u32;

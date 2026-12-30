@@ -9,7 +9,8 @@ use crate::index::{ImageSample, VisionMatchReason, VisionScreenResult};
 use crate::phash::{compute_dct_phash64, hamming_distance, PhashMatch, PhashMihBands};
 use decontam_core::{
     binary_search_sha256, dot_product_le_f32, l2_normalize, read_le_u32, read_le_u64, sha256_bytes,
-    DecontamError, MappedContainer, MmapIndexReader, Result, VectorMatch,
+    validate_label_id_section, DecontamError, DecontamScreener, MappedContainer, MmapIndexReader,
+    Result, VectorMatch,
 };
 
 #[derive(Debug, Clone)]
@@ -72,18 +73,7 @@ impl VdecnReader {
             ("phash_labels", &ranges.phash_labels),
             ("vector_labels", &ranges.vector_labels),
         ] {
-            let sec = &bytes[range.clone()];
-            for i in 0..(sec.len() / 4) {
-                let lid = read_le_u32(sec, i) as usize;
-                if lid >= num_labels {
-                    return Err(DecontamError::InvalidIndex {
-                        path: path_ref.to_path_buf(),
-                        reason: format!(
-                            "{sec_name}[{i}] label_id {lid} out of bounds (labels.len() = {num_labels})"
-                        ),
-                    });
-                }
-            }
+            validate_label_id_section(bytes, range, sec_name, num_labels, path_ref)?;
         }
 
         let phash_mih = PhashMihBands::build(&bytes[ranges.phash_hashes.clone()]);
@@ -278,6 +268,15 @@ impl MmapVisionIndex {
     /// Screen a batch of image samples in parallel using Rayon.
     pub fn screen_batch(&self, samples: &[ImageSample]) -> Result<Vec<VisionScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
+    }
+}
+
+impl DecontamScreener for MmapVisionIndex {
+    type Sample = ImageSample;
+    type Outcome = VisionScreenResult;
+
+    fn screen_sample(&self, sample: &ImageSample) -> Result<VisionScreenResult> {
+        self.screen(sample)
     }
 }
 

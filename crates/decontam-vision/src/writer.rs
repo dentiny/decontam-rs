@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use decontam_core::{write_atomic_container, Result};
+use decontam_core::{write_atomic_container, write_exact_sha256_section, ExactSha256Entry, Result};
 
 use crate::format::{VisionFormat, VisionIndexHeader, VisionIndexMetadata};
 
@@ -9,7 +9,7 @@ use crate::format::{VisionFormat, VisionIndexHeader, VisionIndexMetadata};
 pub(crate) struct VisionWritePayload<'a> {
     pub embedding_dim: u32,
     pub eval_image_count: u64,
-    pub exact_sorted: &'a [([u8; 32], u32)],
+    pub exact_sorted: &'a [ExactSha256Entry],
     pub phash_entries: &'a [(u64, u32)],
     pub vector_data: &'a [f32],
     pub vector_label_ids: &'a [u32],
@@ -30,12 +30,7 @@ pub(crate) fn write_vdecn_file(path: &Path, payload: VisionWritePayload<'_>) -> 
     };
 
     write_atomic_container::<VisionFormat>(path, &header, &metadata, |w| {
-        for (digest, _) in payload.exact_sorted {
-            w.write_all(digest)?;
-        }
-        for &(_, label_id) in payload.exact_sorted {
-            w.write_all(&label_id.to_le_bytes())?;
-        }
+        write_exact_sha256_section(w, payload.exact_sorted)?;
         for &(hash, _) in payload.phash_entries {
             w.write_all(&hash.to_le_bytes())?;
         }

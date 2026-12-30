@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AudioConfig;
 use crate::fingerprint::{compute_acoustic_fingerprints, AcousticFingerprintIndex};
-use crate::writer::{write_adecn_file, AudioWritePayload, ClipWriteEntry, ExactWriteEntry};
-use decontam_core::{sha256_bytes, LabelInterner, Result, VectorIndex};
+use crate::writer::{write_adecn_file, AudioWritePayload, ClipWriteEntry};
+use decontam_core::{
+    intern_and_sort_sha256, sha256_bytes, DecontamScreener, LabelInterner, Result,
+    ScreeningOutcome, VectorIndex,
+};
 use decontam_text::{Document, MatchReason, ScreenOptions, TextDecontamIndex};
 
 /// Mono PCM waveform buffer used to compute acoustic sub-fingerprints on the fly.
@@ -73,6 +76,13 @@ pub enum AudioMatchReason {
 pub struct AudioScreenResult {
     pub contaminated: bool,
     pub reasons: Vec<AudioMatchReason>,
+}
+
+impl ScreeningOutcome for AudioScreenResult {
+    #[inline]
+    fn is_contaminated(&self) -> bool {
+        self.contaminated
+    }
 }
 
 /// Unified 4-layer audio decontamination funnel:
@@ -261,15 +271,7 @@ impl AudioDecontamIndex {
     /// Persist all indexed audio layers atomically to an `.adecn` file for read-only `mmap` sharing.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
         let mut interner = LabelInterner::default();
-
-        let mut exact_sorted: Vec<ExactWriteEntry> = Vec::with_capacity(self.exact_sha256.len());
-        for (&digest, label) in &self.exact_sha256 {
-            exact_sorted.push(ExactWriteEntry {
-                digest,
-                label_id: interner.intern(label)?,
-            });
-        }
-        exact_sorted.sort_unstable_by_key(|entry| entry.digest);
+        let exact_sorted = intern_and_sort_sha256(&self.exact_sha256, &mut interner)?;
 
         let mut clips: Vec<ClipWriteEntry<'_>> = Vec::with_capacity(self.acoustic.len());
         for clip in self.acoustic.clips() {
@@ -302,5 +304,14 @@ impl AudioDecontamIndex {
                 labels: interner.into_labels(),
             },
         )
+    }
+}
+
+impl DecontamScreener for AudioDecontamIndex {
+    type Sample = AudioSample;
+    type Outcome = AudioScreenResult;
+
+    fn screen_sample(&self, sample: &AudioSample) -> Result<AudioScreenResult> {
+        self.screen(sample)
     }
 }
