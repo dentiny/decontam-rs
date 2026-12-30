@@ -1,0 +1,30 @@
+[package]
+name = "decontam-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, mmap-backed n-gram & multi-defense benchmark decontamination library and CLI in Rust."
+license = "MIT"
+repository = "https://github.com/dentiny/decontam-rs"
+keywords = ["decontamination", "llm", "nlp", "ngram", "mmap"]
+categories = ["text-processing", "science", "command-line-utilities"]
+
+[lib]
+name = "decontam_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "decontam"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tempfile = "3"
