@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use decontam_core::{DecontamError, Result};
+use decontam_core::{read_le_u64, DecontamError, Result};
 
 const DCT_SIZE: usize = 32;
 const LOW_FREQ_SIZE: usize = 8;
@@ -252,6 +252,125 @@ impl PhashIndex {
     }
 }
 
+const MIH_BUCKETS: usize = 1 << 16; // 65,536 16-bit buckets per band
+const MIN_MIH_ENTRIES: usize = 256;
+
+/// Compact Compressed-Sparse-Row (CSR) 4-band 16-bit Multi-Index Hashing directory
+/// built directly over a mapped little-endian `u64` pHash slice.
+///
+/// Unlike `HashMap<u16, Vec<usize>>`, each band uses just two contiguous `Vec<u32>` arrays
+/// (`offsets` of length 65,537 and `indices` of length `N`), eliminating tens of thousands of
+/// small heap allocations and providing `O(1)` bucket lookup for `max_hamming_distance <= 3`.
+#[derive(Debug, Clone)]
+pub struct PhashMihBands {
+    bands: [(Vec<u32>, Vec<u32>); 4],
+}
+
+impl PhashMihBands {
+    /// Build 4 CSR 16-bit MIH bands over a mapped little-endian `u64` pHash section.
+    ///
+    /// Returns `None` for small sections (`< 256` entries) where a linear `POPCNT` scan
+    /// already fits inside L1 cache, or if `count > u32::MAX`.
+    pub fn build(hashes_le_bytes: &[u8]) -> Option<Self> {
+        let count = hashes_le_bytes.len() / 8;
+        if count < MIN_MIH_ENTRIES || count > u32::MAX as usize {
+            return None;
+        }
+        Self::build_unconditional(hashes_le_bytes)
+    }
+
+    /// Build 4 CSR 16-bit MIH bands unconditionally (useful for tests & benchmarks).
+    pub fn build_unconditional(hashes_le_bytes: &[u8]) -> Option<Self> {
+        let count = hashes_le_bytes.len() / 8;
+        if count > u32::MAX as usize {
+            return None;
+        }
+
+        let mut offsets = [
+            vec![0u32; MIH_BUCKETS + 1],
+            vec![0u32; MIH_BUCKETS + 1],
+            vec![0u32; MIH_BUCKETS + 1],
+            vec![0u32; MIH_BUCKETS + 1],
+        ];
+
+        // Pass 1: count entries per 16-bit bucket in each of the 4 bands
+        for i in 0..count {
+            let h = read_le_u64(hashes_le_bytes, i);
+            for (b, off) in offsets.iter_mut().enumerate() {
+                let key = ((h >> (b * 16)) & 0xffff) as usize;
+                off[key + 1] += 1;
+            }
+        }
+
+        // Prefix sums -> bucket start offsets
+        for off in &mut offsets {
+            let mut acc = 0u32;
+            for slot in off.iter_mut() {
+                acc += *slot;
+                *slot = acc;
+            }
+        }
+
+        // Pass 2: scatter entry indices into flat CSR arrays
+        let mut cursor = [
+            offsets[0].clone(),
+            offsets[1].clone(),
+            offsets[2].clone(),
+            offsets[3].clone(),
+        ];
+        let mut indices = [
+            vec![0u32; count],
+            vec![0u32; count],
+            vec![0u32; count],
+            vec![0u32; count],
+        ];
+        for i in 0..count {
+            let h = read_le_u64(hashes_le_bytes, i);
+            for b in 0..4 {
+                let key = ((h >> (b * 16)) & 0xffff) as usize;
+                let dst = cursor[b][key] as usize;
+                indices[b][dst] = i as u32;
+                cursor[b][key] += 1;
+            }
+        }
+
+        let [o0, o1, o2, o3] = offsets;
+        let [i0, i1, i2, i3] = indices;
+        Some(Self {
+            bands: [(o0, i0), (o1, i1), (o2, i2), (o3, i3)],
+        })
+    }
+
+    /// Exact closest-match search for `max_hamming_distance <= 3` directly over `hashes_le_bytes`,
+    /// returning `(entry_idx, matched_hash, hamming_distance)`.
+    pub fn query(
+        &self,
+        hashes_le_bytes: &[u8],
+        query_hash: u64,
+        max_hamming_distance: u32,
+    ) -> Option<(usize, u64, u32)> {
+        debug_assert!(max_hamming_distance <= 3);
+        let mut best: Option<(usize, u64, u32)> = None;
+        for (band_i, (offsets, indices)) in self.bands.iter().enumerate() {
+            let key = ((query_hash >> (band_i * 16)) & 0xffff) as usize;
+            let lo = offsets[key] as usize;
+            let hi = offsets[key + 1] as usize;
+            for &raw_idx in &indices[lo..hi] {
+                let idx = raw_idx as usize;
+                let h = read_le_u64(hashes_le_bytes, idx);
+                let d = hamming_distance(query_hash, h);
+                if d <= max_hamming_distance && best.is_none_or(|(_, _, bd)| d < bd) {
+                    best = Some((idx, h, d));
+                    if d == 0 {
+                        return best;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +461,27 @@ mod tests {
         let hit_lin = idx.query(perturbed_4, 4).unwrap();
         assert_eq!(hit_lin.label, "bench_target");
         assert_eq!(hit_lin.hamming_distance, 4);
+    }
+
+    #[test]
+    fn csr_mih_bands_match_brute_force_on_mapped_bytes() {
+        let mut hashes: Vec<u64> = (0..512u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let target: u64 = 0x1234_5678_9abc_def0;
+        hashes[300] = target;
+
+        let mut bytes = Vec::with_capacity(hashes.len() * 8);
+        for &h in &hashes {
+            bytes.extend_from_slice(&h.to_le_bytes());
+        }
+
+        let mih = PhashMihBands::build(&bytes).expect("count >= 256");
+        let q3 = target ^ (1u64 << 2) ^ (1u64 << 19) ^ (1u64 << 37);
+        let hit = mih.query(&bytes, q3, 3).unwrap();
+        assert_eq!(hit, (300, target, 3));
+
+        let q4 = q3 ^ (1u64 << 55);
+        assert!(mih.query(&bytes, q4, 3).is_none());
     }
 }

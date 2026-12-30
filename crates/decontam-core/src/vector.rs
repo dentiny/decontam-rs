@@ -143,7 +143,29 @@ pub fn l2_normalize(vec: &[f32], expected_dim: usize) -> Result<Vec<f32>> {
 
 #[inline]
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    let mut acc = [0.0f32; 8];
+    let ac = a.chunks_exact(8);
+    let bc = b.chunks_exact(8);
+    let a_rem = ac.remainder();
+    let b_rem = bc.remainder();
+
+    for (x, y) in ac.zip(bc) {
+        acc[0] += x[0] * y[0];
+        acc[1] += x[1] * y[1];
+        acc[2] += x[2] * y[2];
+        acc[3] += x[3] * y[3];
+        acc[4] += x[4] * y[4];
+        acc[5] += x[5] * y[5];
+        acc[6] += x[6] * y[6];
+        acc[7] += x[7] * y[7];
+    }
+
+    let mut tail = 0.0f32;
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        tail += x * y;
+    }
+
+    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]) + tail
 }
 
 #[cfg(test)]

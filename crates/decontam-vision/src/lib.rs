@@ -15,5 +15,5 @@ pub use index::{
     sha256_bytes, EvalImage, GrayscaleImage, ImageSample, VisionDecontamIndex, VisionMatchReason,
     VisionScreenResult,
 };
-pub use phash::{compute_dct_phash64, hamming_distance, PhashIndex, PhashMatch};
+pub use phash::{compute_dct_phash64, hamming_distance, PhashIndex, PhashMatch, PhashMihBands};
 pub use reader::{MmapVisionIndex, VdecnReader};

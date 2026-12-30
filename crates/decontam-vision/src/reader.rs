@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::config::VisionConfig;
 use crate::format::{VisionFormat, VisionIndexHeader, VisionIndexMetadata, VISION_HEADER_SIZE};
 use crate::index::{ImageSample, VisionMatchReason, VisionScreenResult};
-use crate::phash::{compute_dct_phash64, hamming_distance, PhashMatch};
+use crate::phash::{compute_dct_phash64, hamming_distance, PhashMatch, PhashMihBands};
 use decontam_core::{
     binary_search_sha256, dot_product_le_f32, l2_normalize, read_le_u32, read_le_u64, sha256_bytes,
     DecontamError, MappedContainer, MmapIndexReader, Result, VectorMatch,
@@ -30,6 +30,7 @@ struct VisionSectionRanges {
 pub struct VdecnReader {
     container: MappedContainer<VisionFormat>,
     ranges: VisionSectionRanges,
+    phash_mih: Option<PhashMihBands>,
 }
 
 impl MmapIndexReader for VdecnReader {
@@ -85,7 +86,12 @@ impl VdecnReader {
             }
         }
 
-        Ok(Self { container, ranges })
+        let phash_mih = PhashMihBands::build(&bytes[ranges.phash_hashes.clone()]);
+        Ok(Self {
+            container,
+            ranges,
+            phash_mih,
+        })
     }
 
     #[inline]
@@ -111,7 +117,10 @@ impl VdecnReader {
         Some(self.metadata().labels[lid].as_str())
     }
 
-    /// Zero-copy `POPCNT` Hamming scan over the mapped `u64` pHash section.
+    /// Zero-copy `POPCNT` Hamming search over the mapped `u64` pHash section.
+    ///
+    /// Automatically uses 4-band CSR Multi-Index Hashing when `max_hamming_distance <= 3`
+    /// and the table has `>= 256` entries, falling back to contiguous `POPCNT` scan otherwise.
     pub fn query_phash(&self, query_hash: u64, max_hamming_distance: u32) -> Option<PhashMatch> {
         let count = self.header().phash_count as usize;
         if count == 0 {
@@ -121,17 +130,16 @@ impl VdecnReader {
         let hashes_sec = &bytes[self.ranges.phash_hashes.clone()];
         let labels_sec = &bytes[self.ranges.phash_labels.clone()];
 
-        let mut best: Option<(usize, u64, u32)> = None;
-        for i in 0..count {
-            let h = read_le_u64(hashes_sec, i);
-            let d = hamming_distance(query_hash, h);
-            if d <= max_hamming_distance && best.is_none_or(|(_, _, bd)| d < bd) {
-                best = Some((i, h, d));
-                if d == 0 {
-                    break;
-                }
+        let best = if max_hamming_distance <= 3 {
+            if let Some(mih) = &self.phash_mih {
+                mih.query(hashes_sec, query_hash, max_hamming_distance)
+            } else {
+                scan_phash_linear(hashes_sec, count, query_hash, max_hamming_distance)
             }
-        }
+        } else {
+            scan_phash_linear(hashes_sec, count, query_hash, max_hamming_distance)
+        };
+
         best.map(|(idx, matched_hash, d)| {
             let lid = read_le_u32(labels_sec, idx) as usize;
             PhashMatch {
@@ -266,6 +274,26 @@ impl MmapVisionIndex {
     pub fn screen_batch(&self, samples: &[ImageSample]) -> Result<Vec<VisionScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
     }
+}
+
+fn scan_phash_linear(
+    hashes_sec: &[u8],
+    count: usize,
+    query_hash: u64,
+    max_hamming_distance: u32,
+) -> Option<(usize, u64, u32)> {
+    let mut best: Option<(usize, u64, u32)> = None;
+    for i in 0..count {
+        let h = read_le_u64(hashes_sec, i);
+        let d = hamming_distance(query_hash, h);
+        if d <= max_hamming_distance && best.is_none_or(|(_, _, bd)| d < bd) {
+            best = Some((i, h, d));
+            if d == 0 {
+                break;
+            }
+        }
+    }
+    best
 }
 
 fn compute_vision_ranges(header: &VisionIndexHeader) -> VisionSectionRanges {
