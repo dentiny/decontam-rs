@@ -1,20 +1,19 @@
 use std::collections::HashMap;
-use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 
 use crate::config::{AcousticConfig, AudioConfig};
 use crate::fingerprint::{compute_acoustic_fingerprints, AcousticMatch};
-use crate::format::{AudioIndexHeader, AudioIndexMetadata, AUDIO_HEADER_SIZE, CLIP_DESC_SIZE};
+use crate::format::{
+    AudioFormat, AudioIndexHeader, AudioIndexMetadata, AUDIO_HEADER_SIZE, CLIP_DESC_SIZE,
+};
 use crate::index::{AudioMatchReason, AudioSample, AudioScreenResult};
 use decontam_core::{
-    binary_search_sha256, dot_product_le_f32, hex_encode, l2_normalize, read_le_u32, sha256_bytes,
-    DecontamError, Result, VectorMatch,
+    binary_search_sha256, dot_product_le_f32, l2_normalize, read_le_u32, sha256_bytes,
+    DecontamError, MappedContainer, MmapIndexReader, Result, VectorMatch,
 };
 use decontam_text::{Document, ScreenOptions, TextDecontamIndex};
 
@@ -42,105 +41,46 @@ struct MappedClipMeta {
 /// inverted index on open for fast Shazam-style time-offset voting.
 #[derive(Debug)]
 pub struct AdecnReader {
-    mmap: Mmap,
-    header: AudioIndexHeader,
+    container: MappedContainer<AudioFormat>,
     ranges: AudioSectionRanges,
     clips: Vec<MappedClipMeta>,
     lo16_index: HashMap<u16, Vec<(usize, usize)>>,
     hi16_index: HashMap<u16, Vec<(usize, usize)>>,
-    metadata: AudioIndexMetadata,
-    sha256_hex: String,
+}
+
+impl MmapIndexReader for AdecnReader {
+    type Header = AudioIndexHeader;
+    type Metadata = AudioIndexMetadata;
+
+    fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open(path)
+    }
+
+    #[inline]
+    fn header(&self) -> &AudioIndexHeader {
+        self.container.header()
+    }
+
+    #[inline]
+    fn metadata(&self) -> &AudioIndexMetadata {
+        self.container.metadata()
+    }
+
+    #[inline]
+    fn sha256_hex(&self) -> &str {
+        self.container.sha256_hex()
+    }
 }
 
 impl AdecnReader {
     /// Open and strictly validate an `.adecn` file via read-only `mmap` (fail-closed).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(|source| DecontamError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-        // SAFETY: `.adecn` files are opened read-only and published via atomic temp-file rename.
-        let mmap = unsafe {
-            MmapOptions::new()
-                .map(&file)
-                .map_err(|source| DecontamError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-        };
-
-        let bytes = &mmap[..];
-        let header = AudioIndexHeader::decode(bytes, path)?;
-
-        let payload_u64 = header
-            .payload_byte_len()
-            .ok_or_else(|| DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "header payload byte length overflows u64".to_owned(),
-            })?;
-        let payload_len =
-            usize::try_from(payload_u64).map_err(|_| DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "payload byte length exceeds platform usize".to_owned(),
-            })?;
-        let meta_len_off = AUDIO_HEADER_SIZE.checked_add(payload_len).ok_or_else(|| {
-            DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "metadata offset overflows usize".to_owned(),
-            }
-        })?;
-        let meta_json_start =
-            meta_len_off
-                .checked_add(4)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "metadata start overflows usize".to_owned(),
-                })?;
-
-        if bytes.len() < meta_json_start {
-            return Err(DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "truncated file: got {} bytes, need at least {meta_json_start}",
-                    bytes.len()
-                ),
-            });
-        }
-
-        let meta_len = u32::from_le_bytes(
-            bytes[meta_len_off..meta_json_start]
-                .try_into()
-                .expect("4-byte slice"),
-        ) as usize;
-        let expected_size =
-            meta_json_start
-                .checked_add(meta_len)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "metadata length overflows usize".to_owned(),
-                })?;
-        if bytes.len() != expected_size {
-            return Err(DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "file size mismatch: got {} bytes, expected {expected_size}",
-                    bytes.len()
-                ),
-            });
-        }
-
-        let metadata: AudioIndexMetadata =
-            serde_json::from_slice(&bytes[meta_json_start..expected_size]).map_err(|err| {
-                DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: format!("invalid audio metadata JSON trailer: {err}"),
-                }
-            })?;
-
+        let path_ref = path.as_ref();
+        let container = MappedContainer::<AudioFormat>::open(path_ref)?;
+        let header = *container.header();
         let ranges = compute_audio_ranges(&header);
-        let num_labels = metadata.labels.len();
+        let bytes = container.bytes();
+        let num_labels = container.metadata().labels.len();
 
         // Validate exact & vector label IDs
         for (sec_name, range) in [
@@ -152,7 +92,7 @@ impl AdecnReader {
                 let lid = read_le_u32(sec, i) as usize;
                 if lid >= num_labels {
                     return Err(DecontamError::InvalidIndex {
-                        path: path.to_path_buf(),
+                        path: path_ref.to_path_buf(),
                         reason: format!(
                             "{sec_name}[{i}] label_id {lid} out of bounds (labels.len() = {num_labels})"
                         ),
@@ -181,7 +121,7 @@ impl AdecnReader {
 
             if label_id >= num_labels {
                 return Err(DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
+                    path: path_ref.to_path_buf(),
                     reason: format!(
                         "clip[{clip_id}] label_id {label_id} out of bounds (labels.len() = {num_labels})"
                     ),
@@ -192,7 +132,7 @@ impl AdecnReader {
                 .is_none_or(|end| end > total_frames)
             {
                 return Err(DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
+                    path: path_ref.to_path_buf(),
                     reason: format!(
                         "clip[{clip_id}] frame range {fp_offset}..+{fp_len} exceeds total_fp_frames {total_frames}"
                     ),
@@ -218,40 +158,35 @@ impl AdecnReader {
             });
         }
 
-        let digest = Sha256::digest(bytes);
-        let sha256_hex = hex_encode(&digest);
-
         Ok(Self {
-            mmap,
-            header,
+            container,
             ranges,
             clips,
             lo16_index,
             hi16_index,
-            metadata,
-            sha256_hex,
         })
     }
 
     #[inline]
     pub fn header(&self) -> &AudioIndexHeader {
-        &self.header
+        self.container.header()
     }
 
     #[inline]
     pub fn metadata(&self) -> &AudioIndexMetadata {
-        &self.metadata
+        self.container.metadata()
     }
 
     #[inline]
     pub fn sha256_hex(&self) -> &str {
-        &self.sha256_hex
+        self.container.sha256_hex()
     }
 
     pub fn query_exact_sha256(&self, digest: &[u8; 32]) -> Option<&str> {
-        let idx = binary_search_sha256(&self.mmap[self.ranges.exact_digests.clone()], digest)?;
-        let lid = read_le_u32(&self.mmap[self.ranges.exact_labels.clone()], idx) as usize;
-        Some(self.metadata.labels[lid].as_str())
+        let bytes = self.container.bytes();
+        let idx = binary_search_sha256(&bytes[self.ranges.exact_digests.clone()], digest)?;
+        let lid = read_le_u32(&bytes[self.ranges.exact_labels.clone()], idx) as usize;
+        Some(self.metadata().labels[lid].as_str())
     }
 
     /// Zero-copy acoustic fingerprint alignment verified directly over mapped `u32` frames.
@@ -285,7 +220,7 @@ impl AdecnReader {
         candidates.sort_unstable_by_key(|b| std::cmp::Reverse(b.1));
         candidates.truncate(64);
 
-        let fp_sec = &self.mmap[self.ranges.fp_frames.clone()];
+        let fp_sec = &self.container.bytes()[self.ranges.fp_frames.clone()];
         let mut best: Option<AcousticMatch> = None;
 
         for ((clip_id, offset), _) in candidates {
@@ -295,7 +230,7 @@ impl AdecnReader {
                     && best.as_ref().is_none_or(|b| ber < b.bit_error_rate)
                 {
                     best = Some(AcousticMatch {
-                        label: self.metadata.labels[clip.label_id].clone(),
+                        label: self.metadata().labels[clip.label_id].clone(),
                         bit_error_rate: ber,
                         matched_frames: win,
                         frame_offset: offset,
@@ -315,13 +250,14 @@ impl AdecnReader {
                 "cosine threshold must be in (0.0, 1.0], got {threshold}"
             )));
         }
-        let dim = self.header.embedding_dim as usize;
-        if self.header.vector_count == 0 || dim == 0 {
+        let dim = self.header().embedding_dim as usize;
+        if self.header().vector_count == 0 || dim == 0 {
             return Ok(None);
         }
         let query_unit = l2_normalize(embedding, dim)?;
-        let vec_sec = &self.mmap[self.ranges.vector_data.clone()];
-        let labels_sec = &self.mmap[self.ranges.vector_labels.clone()];
+        let bytes = self.container.bytes();
+        let vec_sec = &bytes[self.ranges.vector_data.clone()];
+        let labels_sec = &bytes[self.ranges.vector_labels.clone()];
         let row_bytes = dim * 4;
 
         let mut best_idx: Option<usize> = None;
@@ -338,7 +274,7 @@ impl AdecnReader {
             Some(idx) if best_sim >= threshold => {
                 let lid = read_le_u32(labels_sec, idx) as usize;
                 Ok(Some(VectorMatch {
-                    label: self.metadata.labels[lid].clone(),
+                    label: self.metadata().labels[lid].clone(),
                     cosine_similarity: best_sim.clamp(-1.0, 1.0),
                 }))
             }

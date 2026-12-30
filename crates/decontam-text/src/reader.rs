@@ -1,12 +1,11 @@
-use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
-use memmap2::{Mmap, MmapOptions};
-use sha2::{Digest, Sha256};
+use decontam_core::{MappedContainer, MmapIndexReader, Result};
 
-use crate::format::{binary_search_le_u64, IndexHeader, IndexMetadata, PrefixBuckets, HEADER_SIZE};
-use decontam_core::{hex_encode, DecontamError, Result};
+use crate::format::{
+    binary_search_le_u64, IndexHeader, IndexMetadata, PrefixBuckets, TextFormat, HEADER_SIZE,
+};
 
 /// Validated byte ranges of all five sorted `u64` sections inside a `.decn` file.
 #[derive(Debug, Clone)]
@@ -24,154 +23,79 @@ struct SectionRanges {
 /// of the physical memory pages through the OS Page Cache.
 #[derive(Debug)]
 pub struct DecnReader {
-    mmap: Mmap,
-    header: IndexHeader,
+    container: MappedContainer<TextFormat>,
     ranges: SectionRanges,
     ngram_buckets: Option<PrefixBuckets>,
     wrapped_buckets: Option<PrefixBuckets>,
     short_p3_buckets: Option<PrefixBuckets>,
     short_full_buckets: Option<PrefixBuckets>,
-    metadata: IndexMetadata,
-    sha256_hex: String,
+}
+
+impl MmapIndexReader for DecnReader {
+    type Header = IndexHeader;
+    type Metadata = IndexMetadata;
+
+    fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open(path)
+    }
+
+    #[inline]
+    fn header(&self) -> &IndexHeader {
+        self.container.header()
+    }
+
+    #[inline]
+    fn metadata(&self) -> &IndexMetadata {
+        self.container.metadata()
+    }
+
+    #[inline]
+    fn sha256_hex(&self) -> &str {
+        self.container.sha256_hex()
+    }
 }
 
 impl DecnReader {
     /// Open and strictly validate a `.decn` file with read-only `mmap` (fail-closed).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(|source| DecontamError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let container = MappedContainer::<TextFormat>::open(path)?;
+        let ranges = compute_section_ranges(container.header());
+        let bytes = container.bytes();
 
-        // SAFETY: The file is opened read-only and `.decn` files are written atomically
-        // via temp-file + rename so readers never observe partial in-place mutations.
-        let mmap = unsafe {
-            MmapOptions::new()
-                .map(&file)
-                .map_err(|source| DecontamError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-        };
-
-        let bytes = &mmap[..];
-        let header = IndexHeader::decode(bytes, path)?;
-
-        let total_entries =
-            header
-                .total_u64_entries()
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "header section counts overflow u64".to_owned(),
-                })?;
-        let u64_bytes =
-            total_entries
-                .checked_mul(8)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "header section byte length overflows u64".to_owned(),
-                })?;
-        let u64_bytes_usize =
-            usize::try_from(u64_bytes).map_err(|_| DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "section byte length exceeds platform usize".to_owned(),
-            })?;
-        let meta_len_off = HEADER_SIZE.checked_add(u64_bytes_usize).ok_or_else(|| {
-            DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "metadata offset overflows usize".to_owned(),
-            }
-        })?;
-
-        let meta_json_start =
-            meta_len_off
-                .checked_add(4)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "metadata start overflows usize".to_owned(),
-                })?;
-        if bytes.len() < meta_json_start {
-            return Err(DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "truncated file: got {} bytes, need at least {meta_json_start}",
-                    bytes.len()
-                ),
-            });
-        }
-
-        let meta_len = u32::from_le_bytes(
-            bytes[meta_len_off..meta_json_start]
-                .try_into()
-                .expect("4-byte slice"),
-        ) as usize;
-        let expected_size =
-            meta_json_start
-                .checked_add(meta_len)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "metadata length overflows usize".to_owned(),
-                })?;
-        if bytes.len() != expected_size {
-            return Err(DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "file size mismatch: got {} bytes, expected {expected_size}",
-                    bytes.len()
-                ),
-            });
-        }
-
-        let metadata: IndexMetadata =
-            serde_json::from_slice(&bytes[meta_json_start..expected_size]).map_err(|err| {
-                DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: format!("invalid metadata JSON trailer: {err}"),
-                }
-            })?;
-
-        let ranges = compute_section_ranges(&header);
         let ngram_buckets = PrefixBuckets::build(&bytes[ranges.ngram.clone()]);
         let wrapped_buckets = PrefixBuckets::build(&bytes[ranges.wrapped.clone()]);
         let short_p3_buckets = PrefixBuckets::build(&bytes[ranges.short_prefix3.clone()]);
         let short_full_buckets = PrefixBuckets::build(&bytes[ranges.short_full.clone()]);
 
-        let digest = Sha256::digest(bytes);
-        let sha256_hex = hex_encode(&digest);
-
         Ok(Self {
-            mmap,
-            header,
+            container,
             ranges,
             ngram_buckets,
             wrapped_buckets,
             short_p3_buckets,
             short_full_buckets,
-            metadata,
-            sha256_hex,
         })
     }
 
     #[inline]
     pub fn header(&self) -> &IndexHeader {
-        &self.header
+        self.container.header()
     }
 
     #[inline]
     pub fn metadata(&self) -> &IndexMetadata {
-        &self.metadata
+        self.container.metadata()
     }
 
     /// Cached SHA-256 hex digest of the mapped `.decn` file for audit receipts.
     #[inline]
     pub fn sha256_hex(&self) -> &str {
-        &self.sha256_hex
+        self.container.sha256_hex()
     }
 
     #[inline]
     pub fn contains_ngram(&self, hash: u64) -> bool {
-        let sec = &self.mmap[self.ranges.ngram.clone()];
+        let sec = &self.container.bytes()[self.ranges.ngram.clone()];
         match &self.ngram_buckets {
             Some(b) => b.contains(sec, hash),
             None => binary_search_le_u64(sec, hash),
@@ -180,7 +104,7 @@ impl DecnReader {
 
     #[inline]
     pub fn contains_wrapped(&self, hash: u64) -> bool {
-        let sec = &self.mmap[self.ranges.wrapped.clone()];
+        let sec = &self.container.bytes()[self.ranges.wrapped.clone()];
         match &self.wrapped_buckets {
             Some(b) => b.contains(sec, hash),
             None => binary_search_le_u64(sec, hash),
@@ -189,7 +113,7 @@ impl DecnReader {
 
     #[inline]
     pub fn contains_short_prefix3(&self, hash: u64) -> bool {
-        let sec = &self.mmap[self.ranges.short_prefix3.clone()];
+        let sec = &self.container.bytes()[self.ranges.short_prefix3.clone()];
         match &self.short_p3_buckets {
             Some(b) => b.contains(sec, hash),
             None => binary_search_le_u64(sec, hash),
@@ -198,7 +122,7 @@ impl DecnReader {
 
     #[inline]
     pub fn contains_short_full(&self, hash: u64) -> bool {
-        let sec = &self.mmap[self.ranges.short_full.clone()];
+        let sec = &self.container.bytes()[self.ranges.short_full.clone()];
         match &self.short_full_buckets {
             Some(b) => b.contains(sec, hash),
             None => binary_search_le_u64(sec, hash),
@@ -207,7 +131,7 @@ impl DecnReader {
 
     #[inline]
     pub fn contains_url(&self, hash: u64) -> bool {
-        binary_search_le_u64(&self.mmap[self.ranges.url.clone()], hash)
+        binary_search_le_u64(&self.container.bytes()[self.ranges.url.clone()], hash)
     }
 
     #[inline]
@@ -217,12 +141,12 @@ impl DecnReader {
 
     #[inline]
     pub fn has_wrapped(&self) -> bool {
-        self.header.wrapped_window_chars > 0 && !self.ranges.wrapped.is_empty()
+        self.header().wrapped_window_chars > 0 && !self.ranges.wrapped.is_empty()
     }
 
     #[inline]
     pub fn has_short_items(&self) -> bool {
-        self.header.short_lengths_mask != 0 && !self.ranges.short_full.is_empty()
+        self.header().short_lengths_mask != 0 && !self.ranges.short_full.is_empty()
     }
 }
 
@@ -249,6 +173,7 @@ fn compute_section_ranges(header: &IndexHeader) -> SectionRanges {
 
 #[cfg(test)]
 mod tests {
+    use decontam_core::DecontamError;
     use tempfile::tempdir;
 
     use super::*;
@@ -274,7 +199,6 @@ mod tests {
 
         let original = std::fs::read(&path).unwrap();
 
-        // Truncated file -> fail-closed
         let trunc_path = dir.path().join("trunc.decn");
         std::fs::write(&trunc_path, &original[..original.len() - 5]).unwrap();
         assert!(matches!(
@@ -282,9 +206,8 @@ mod tests {
             Err(DecontamError::InvalidIndex { .. })
         ));
 
-        // Trailing garbage bytes -> fail-closed
         let extra_path = dir.path().join("extra.decn");
-        let mut with_extra = original.clone();
+        let mut with_extra = original;
         with_extra.extend_from_slice(b"junk");
         std::fs::write(&extra_path, &with_extra).unwrap();
         assert!(matches!(
@@ -292,7 +215,6 @@ mod tests {
             Err(DecontamError::InvalidIndex { .. })
         ));
 
-        // Valid file opens cleanly with 64-char SHA-256 hex digest
         let reader = DecnReader::open(&path).unwrap();
         assert_eq!(reader.sha256_hex().len(), 64);
         assert_eq!(reader.header().ngram_count, 2);
