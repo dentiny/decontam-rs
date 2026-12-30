@@ -18,31 +18,53 @@ static CONTAINER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Format specification trait implemented by each modality's binary container
 /// (`.decn` for text, `.vdecn` for vision, `.adecn` for audio).
+///
+/// Implementing this trait lets a modality reuse [`write_atomic_container`] for
+/// atomic serialization and [`MappedContainer`] for fail-closed, read-only `mmap`
+/// loading without duplicating header/trailer framing or `unsafe` `mmap` code.
 pub trait IndexFormat {
-    /// Fixed-size parsed header struct encoded in the first 64 bytes.
+    /// Fixed-size parsed header struct encoded in the first 64 bytes of the container.
     type Header;
-    /// JSON-serialized metadata trailer stored at the end of the container.
+
+    /// JSON-serialized metadata trailer stored after the binary payload at the end of the file.
     type Metadata: Serialize + DeserializeOwned;
 
-    /// Temporary extension prefix used during atomic temp-file + rename writes (e.g., `"decn"`).
+    /// Temporary extension prefix used during atomic temp-file + rename writes (e.g. `"decn"`).
     const TMP_EXTENSION: &'static str;
 
+    /// Serialize `header` into its fixed 64-byte little-endian binary representation.
     fn encode_header(header: &Self::Header) -> [u8; CONTAINER_HEADER_SIZE];
+
+    /// Parse and validate the 64-byte header from `bytes`, failing closed on bad magic or invalid fields.
     fn decode_header(bytes: &[u8], path: &Path) -> Result<Self::Header>;
-    /// Checked byte length of the binary payload between the 64-byte header and the 4-byte `meta_len`.
+
+    /// Compute the exact byte length of the binary payload between the 64-byte header
+    /// and the 4-byte `meta_len` trailer, returning `None` on arithmetic overflow.
     fn payload_byte_len(header: &Self::Header) -> Option<u64>;
 }
 
-/// Common read-only `mmap` index reader interface implemented by `DecnReader`, `VdecnReader`,
-/// and `AdecnReader`.
+/// Common read-only `mmap` index reader interface implemented by modality readers
+/// (`DecnReader`, `VdecnReader`, and `AdecnReader`).
+///
+/// All implementations open files fail-closed (validating magic, exact byte length,
+/// and metadata integrity) and share read-only memory across processes via OS Page Cache.
 pub trait MmapIndexReader: Sized {
+    /// Parsed fixed-size container header type.
     type Header;
+
+    /// Parsed JSON metadata trailer type.
     type Metadata;
 
+    /// Open and strictly validate an index file via read-only `mmap`.
     fn open(path: impl AsRef<Path>) -> Result<Self>;
+
+    /// Return the parsed container header.
     fn header(&self) -> &Self::Header;
+
+    /// Return the parsed container metadata trailer.
     fn metadata(&self) -> &Self::Metadata;
-    /// Cached SHA-256 hex digest of the mapped container file for audit receipts.
+
+    /// Return the cached lowercase hex `SHA-256` digest of the mapped container file for audit receipts.
     fn sha256_hex(&self) -> &str;
 }
 
