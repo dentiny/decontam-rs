@@ -44,13 +44,35 @@ pub fn binary_search_sha256(section: &[u8], target: &[u8; 32]) -> Option<usize> 
 
 /// Alignment-safe, zero-copy dot product between a query unit vector `&[f32]`
 /// and a little-endian `f32` row mapped directly inside an `mmap` slice.
+///
+/// Uses 8 independent accumulators (`chunks_exact(8)` / `32` bytes per step) to break
+/// the floating-point FMA latency chain and enable LLVM NEON / AVX2 auto-vectorization
+/// in 100% safe Rust.
 #[inline]
 pub fn dot_product_le_f32(query: &[f32], row_le_bytes: &[u8]) -> f32 {
-    query
-        .iter()
-        .zip(row_le_bytes.chunks_exact(4))
-        .map(|(&q, b)| q * f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .sum()
+    let mut acc = [0.0f32; 8];
+    let q_chunks = query.chunks_exact(8);
+    let b_chunks = row_le_bytes.chunks_exact(32);
+    let q_rem = q_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+
+    for (qc, bc) in q_chunks.zip(b_chunks) {
+        acc[0] += qc[0] * f32::from_le_bytes([bc[0], bc[1], bc[2], bc[3]]);
+        acc[1] += qc[1] * f32::from_le_bytes([bc[4], bc[5], bc[6], bc[7]]);
+        acc[2] += qc[2] * f32::from_le_bytes([bc[8], bc[9], bc[10], bc[11]]);
+        acc[3] += qc[3] * f32::from_le_bytes([bc[12], bc[13], bc[14], bc[15]]);
+        acc[4] += qc[4] * f32::from_le_bytes([bc[16], bc[17], bc[18], bc[19]]);
+        acc[5] += qc[5] * f32::from_le_bytes([bc[20], bc[21], bc[22], bc[23]]);
+        acc[6] += qc[6] * f32::from_le_bytes([bc[24], bc[25], bc[26], bc[27]]);
+        acc[7] += qc[7] * f32::from_le_bytes([bc[28], bc[29], bc[30], bc[31]]);
+    }
+
+    let mut tail = 0.0f32;
+    for (&q, b) in q_rem.iter().zip(b_rem.chunks_exact(4)) {
+        tail += q * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+
+    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]) + tail
 }
 
 /// Alignment-safe read of the `idx`-th little-endian `u32` from a byte slice.
@@ -108,5 +130,21 @@ mod tests {
             row_bytes.extend_from_slice(&v.to_le_bytes());
         }
         assert!((dot_product_le_f32(&[0.6, 0.8], &row_bytes) - 1.0).abs() < 1e-6);
+
+        // Verify 8-wide unrolled path + tail across multiple dimensions
+        for dim in [1usize, 7, 8, 13, 64, 515] {
+            let q: Vec<f32> = (0..dim).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+            let v: Vec<f32> = (0..dim).map(|i| ((i % 13) as f32 - 6.0) * 0.07).collect();
+            let mut vb = Vec::with_capacity(dim * 4);
+            for &x in &v {
+                vb.extend_from_slice(&x.to_le_bytes());
+            }
+            let expected: f32 = q.iter().zip(&v).map(|(&a, &b)| a * b).sum();
+            let got = dot_product_le_f32(&q, &vb);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "dim={dim}: {got} vs {expected}"
+            );
+        }
     }
 }

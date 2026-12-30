@@ -2,6 +2,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use decontam_rs::audio::{compute_acoustic_fingerprints, AcousticConfig, AcousticFingerprintIndex};
+use decontam_rs::core::{dot_product_le_f32, read_le_u64};
 use decontam_rs::norm::hash_str_u64;
 use decontam_rs::text::format::{binary_search_le_u64, PrefixBuckets};
 use decontam_rs::text::{
@@ -9,7 +10,8 @@ use decontam_rs::text::{
     TextIndexBuilder, WrappedParagraphConfig,
 };
 use decontam_rs::vision::{
-    EvalImage, ImageSample, MmapVisionIndex, VisionConfig, VisionDecontamIndex,
+    hamming_distance, EvalImage, ImageSample, MmapVisionIndex, PhashMihBands, VisionConfig,
+    VisionDecontamIndex,
 };
 
 fn main() {
@@ -18,6 +20,8 @@ fn main() {
     bench_text_pipeline();
     bench_vision_mmap();
     bench_audio_fingerprint();
+    bench_phash_csr_mih();
+    bench_simd_dot_product();
 }
 
 fn bench_prefix_buckets() {
@@ -261,5 +265,141 @@ fn bench_audio_fingerprint() {
         fp_sec * 1000.0,
         duration_sec as f64 / fp_sec
     );
-    println!("    Offset query: {q_ms:.2} ms");
+    println!("    Offset query: {q_ms:.2} ms\n");
+}
+
+fn bench_phash_csr_mih() {
+    const TABLE_SIZE: usize = 100_000;
+    const QUERIES: usize = 2_000;
+
+    let hashes: Vec<u64> = (0..TABLE_SIZE as u64)
+        .map(|i| {
+            let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        })
+        .collect();
+    let mut bytes = Vec::with_capacity(TABLE_SIZE * 8);
+    for &h in &hashes {
+        bytes.extend_from_slice(&h.to_le_bytes());
+    }
+
+    let queries: Vec<u64> = (0..QUERIES)
+        .map(|i| {
+            if i % 5 == 0 {
+                hashes[(i * 37) % TABLE_SIZE] ^ (1u64 << 3) ^ (1u64 << 21) ^ (1u64 << 44)
+            } else {
+                hash_str_u64(&format!("phash-miss-{i}"))
+            }
+        })
+        .collect();
+
+    let t_build = Instant::now();
+    let mih = PhashMihBands::build(&bytes).unwrap();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let t0 = Instant::now();
+    let mut lin_hits = 0usize;
+    for &q in &queries {
+        let mut hit = false;
+        for i in 0..TABLE_SIZE {
+            if hamming_distance(q, read_le_u64(black_box(&bytes), i)) <= 3 {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            lin_hits += 1;
+        }
+    }
+    let lin_sec = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let mut mih_hits = 0usize;
+    for &q in &queries {
+        if mih.query(black_box(&bytes), black_box(q), 3).is_some() {
+            mih_hits += 1;
+        }
+    }
+    let mih_sec = t1.elapsed().as_secs_f64();
+    assert_eq!(lin_hits, mih_hits);
+
+    println!(
+        "[5] Vision pHash-64 Search ({TABLE_SIZE} hashes, {QUERIES} queries, max_hamming = 3)"
+    );
+    println!("    CSR 4-band MIH build : {build_ms:.2} ms");
+    println!(
+        "    Linear POPCNT scan   : {:.0} queries/s ({:.2} us/query)",
+        QUERIES as f64 / lin_sec,
+        lin_sec * 1e6 / QUERIES as f64
+    );
+    println!(
+        "    CSR 4-band MIH       : {:.0} queries/s ({:.2} us/query) -> {:.1}x speedup\n",
+        QUERIES as f64 / mih_sec,
+        mih_sec * 1e6 / QUERIES as f64,
+        lin_sec / mih_sec
+    );
+}
+
+#[inline(never)]
+fn scalar_dot_le_f32(query: &[f32], row_le_bytes: &[u8]) -> f32 {
+    let mut sum = 0.0f32;
+    for (&q, b) in query.iter().zip(row_le_bytes.chunks_exact(4)) {
+        sum += q * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    sum
+}
+
+fn bench_simd_dot_product() {
+    const NUM_VECS: usize = 10_000;
+    const DIM: usize = 512;
+    const PASSES: usize = 50;
+
+    let query: Vec<f32> = (0..DIM).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
+    let mut matrix_bytes = Vec::with_capacity(NUM_VECS * DIM * 4);
+    for r in 0..NUM_VECS {
+        for c in 0..DIM {
+            let v = (((r + c) % 23) as f32 - 11.0) * 0.01;
+            matrix_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let row_bytes = DIM * 4;
+
+    let t0 = Instant::now();
+    let mut sum0 = 0.0f32;
+    for _ in 0..PASSES {
+        for row in matrix_bytes.chunks_exact(row_bytes) {
+            sum0 += scalar_dot_le_f32(black_box(&query), black_box(row));
+        }
+    }
+    let scalar_sec = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let mut sum1 = 0.0f32;
+    for _ in 0..PASSES {
+        for row in matrix_bytes.chunks_exact(row_bytes) {
+            sum1 += dot_product_le_f32(black_box(&query), black_box(row));
+        }
+    }
+    let simd_sec = t1.elapsed().as_secs_f64();
+    black_box((sum0, sum1));
+
+    let total_dots = (NUM_VECS * PASSES) as f64;
+    let total_gb = (matrix_bytes.len() * PASSES) as f64 / (1024.0 * 1024.0 * 1024.0);
+    println!(
+        "[6] Mapped f32 Cosine Dot Product ({NUM_VECS} x {DIM}-dim, {PASSES} passes = {:.2} GiB scanned)",
+        total_gb
+    );
+    println!(
+        "    Scalar loop          : {:.2} M dots/s ({:.1} GiB/s)",
+        (total_dots / scalar_sec) / 1e6,
+        total_gb / scalar_sec
+    );
+    println!(
+        "    8-wide SIMD-friendly : {:.2} M dots/s ({:.1} GiB/s) -> {:.2}x speedup",
+        (total_dots / simd_sec) / 1e6,
+        total_gb / simd_sec,
+        scalar_sec / simd_sec
+    );
 }
