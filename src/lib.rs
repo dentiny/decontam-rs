@@ -7,5 +7,6 @@
 pub mod error;
 pub mod norm;
 pub mod text;
+pub mod vision;
 
 pub use error::{DecontamError, Result};
