@@ -1,12 +1,13 @@
 # decontam-rs
 
-Fast, read-only `mmap`-backed benchmark decontamination library and CLI in Rust.
+Fast, fail-closed **text and vision** benchmark decontamination library and CLI in Rust.
 
-`decontam-rs` compiles evaluation / holdout corpora into a compact, sorted `.decn` binary index so multiple worker processes on the same host share a single read-only copy through OS Page Cache and screen training corpora in parallel.
+- **Text**: compiles evaluation / holdout corpora into a compact, sorted `.decn` binary index so multiple worker processes on the same host share a single read-only copy through OS Page Cache and screen documents in parallel.
+- **Vision**: screens images through a 3-layer funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming search with 4-band Multi-Index Hashing), and contiguous L2-normalized semantic vector cosine similarity.
 
-## How It Works
+## Text Decontamination: How It Works
 
-Decontamination runs in two phases: **offline index building** and **online read-only screening**.
+Text decontamination runs in two phases: **offline `.decn` index building** and **online read-only `mmap` screening**.
 
 ### 1. Normalization & Zero-Copy Tokenization
 
@@ -60,7 +61,28 @@ Alongside text checks, each document is checked against:
 - **Fail-closed `mmap` reads**: `DecnReader` validates magic (`DECNRS01`), exact file length (rejecting truncation or trailing bytes), JSON metadata, and `normalizer_version` before serving queries. Multiple worker processes mapping the same local `.decn` file share one copy of physical memory via OS Page Cache, and `screen_batch` parallelizes across CPU cores with Rayon without locks.
 - **Non-destructive, monotonic flagging**: `annotate_monotonic` tags rows with `excluded` / `passed`, `reasons`, and the cached `index_sha256` receipt rather than dropping rows. An already-excluded or failed row can never be flipped back to clean.
 
-## CLI Quickstart
+## Vision Decontamination: How It Works
+
+Unlike text, raw image bytes change completely on JPEG re-encoding, resizing, or cropping. `VisionDecontamIndex` runs a **3-layer funnel** from cheapest to most semantically resilient, with each optional layer controlled via `Option<...>` in `VisionConfig`:
+
+### Layer 1: Exact Byte SHA-256
+- `O(1)` lookup on the 32-byte SHA-256 digest of encoded image bytes (`raw_bytes` or precomputed `sha256`).
+- Immediately catches verbatim duplicates with zero false positives.
+
+### Layer 2: Pure-Rust 2D-DCT Perceptual Hash (`pHash-64` + `PhashIndex`)
+- **Hash computation (`compute_dct_phash64`)**:
+  1. Bilinear downscale of grayscale pixels to `32 × 32`.
+  2. Separable 2D DCT-II computing only the top-left `8 × 8` low-frequency block (discarding high-frequency JPEG artifacts and noise).
+  3. Exclude DC `[0][0]` (overall image brightness) and threshold the remaining 63 AC coefficients against their median to pack a `u64` — invariant to resizing, re-encoding, and brightness/contrast shifts.
+- **Hamming distance**: `(a ^ b).count_ones()` compiles to a single hardware `POPCNT` instruction.
+- **Multi-Index Hashing (MIH) acceleration**: splits each 64-bit hash into four 16-bit inverted buckets. For `max_hamming_distance <= 3`, by the pigeonhole principle at least one 16-bit band must match identically, reducing search to 4 hash-table lookups. For `max_hamming_distance >= 4`, falls back to a contiguous `Vec<u64>` `POPCNT` scan for 100% exact recall.
+
+### Layer 3: Semantic Vector Cosine Similarity (`VectorIndex`)
+- Catches **crops, borders, screenshots, and watermarks** where both exact bytes and whole-image `pHash` fail.
+- Stores L2-normalized benchmark embeddings (e.g., CLIP / SigLIP / DINOv2) in a single flat row-major `Vec<f32>` (`[M, dim]`) for cache-friendly, SIMD auto-vectorized dot products (`a · b >= cosine_threshold`, default `0.92`).
+- Fail-closed on dimension mismatches, zero-norm vectors, and `NaN`/`Inf` values, with lock-free Rayon batching (`screen_batch`).
+
+## CLI Quickstart (Text)
 
 ```bash
 # 1. Build a .decn mmap index from a JSONL benchmark file
@@ -82,6 +104,8 @@ cargo run --release -- check \
 
 ## Library Quickstart
 
+### Text
+
 ```rust
 use decontam_rs::text::{
     BuilderConfig, Document, EvalItem, ScreenOptions, TextDecontamIndex, TextIndexBuilder,
@@ -102,6 +126,29 @@ let result = index.screen(
     },
     &ScreenOptions::default(),
 );
+assert!(result.contaminated);
+```
+
+### Vision
+
+```rust
+use decontam_rs::vision::{
+    EvalImage, ImageSample, VisionConfig, VisionDecontamIndex,
+};
+
+let mut index = VisionDecontamIndex::new(VisionConfig::default(), Some(4))?;
+index.add_eval_image(&EvalImage {
+    label: "mmmu_val_001".into(),
+    raw_bytes: Some(b"eval-image-bytes".to_vec()),
+    phash64: Some(0x1234_5678_9abc_def0),
+    embedding: Some(vec![0.8, 0.6, 0.0, 0.0]),
+    ..Default::default()
+})?;
+
+let result = index.screen(&ImageSample {
+    embedding: Some(vec![0.79, 0.61, 0.05, 0.0]),
+    ..Default::default()
+})?;
 assert!(result.contaminated);
 ```
 
