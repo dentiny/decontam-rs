@@ -1,4 +1,11 @@
+use std::io::{self, Write};
+use std::ops::Range;
+use std::path::Path;
+
 use sha2::{Digest, Sha256};
+
+use crate::error::{DecontamError, Result};
+use crate::intern::ExactSha256Entry;
 
 /// Compute the 32-byte SHA-256 digest of a raw byte slice.
 pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -101,6 +108,44 @@ pub fn read_le_u64(section: &[u8], idx: usize) -> u64 {
         section[off + 6],
         section[off + 7],
     ])
+}
+
+/// Write a sorted exact SHA-256 section (all 32-byte digests followed by all 4-byte `u32` label IDs).
+pub fn write_exact_sha256_section(
+    w: &mut impl Write,
+    entries: &[ExactSha256Entry],
+) -> io::Result<()> {
+    for entry in entries {
+        w.write_all(&entry.digest)?;
+    }
+    for entry in entries {
+        w.write_all(&entry.label_id.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Fail-closed validation verifying that every `u32` label ID stored in `bytes[range]`
+/// is strictly less than `num_labels`.
+pub fn validate_label_id_section(
+    bytes: &[u8],
+    range: &Range<usize>,
+    sec_name: &str,
+    num_labels: usize,
+    path: &Path,
+) -> Result<()> {
+    let sec = &bytes[range.clone()];
+    for i in 0..(sec.len() / 4) {
+        let lid = read_le_u32(sec, i) as usize;
+        if lid >= num_labels {
+            return Err(DecontamError::InvalidIndex {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "{sec_name}[{i}] label_id {lid} out of bounds (labels.len() = {num_labels})"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

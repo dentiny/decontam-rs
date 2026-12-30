@@ -3,7 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use decontam_audio::{AudioDecontamIndex, AudioMatchReason, AudioSample, EvalAudio};
-use decontam_core::{sha256_bytes, DecontamError, LabelInterner, Result};
+use decontam_core::{
+    intern_and_sort_sha256, sha256_bytes, DecontamError, DecontamScreener, LabelInterner, Result,
+    ScreeningOutcome,
+};
 use decontam_text::TextDecontamIndex;
 use decontam_vision::{EvalImage, ImageSample, VisionDecontamIndex, VisionMatchReason};
 use rayon::prelude::*;
@@ -13,7 +16,7 @@ use crate::config::VideoConfig;
 use crate::format::{
     VideoIndexMetadata, AUDIO_CONTAINER_FILE, KEYFRAMES_CONTAINER_FILE, VIDEO_CONTAINER_FILE,
 };
-use crate::writer::{write_vddecn_file, VideoExactWriteEntry};
+use crate::writer::write_vddecn_file;
 
 /// One sampled keyframe inside a [`VideoSample`] with its playback timestamp in milliseconds.
 #[derive(Debug, Clone, Default)]
@@ -68,6 +71,13 @@ pub enum VideoMatchReason {
 pub struct VideoScreenResult {
     pub contaminated: bool,
     pub reasons: Vec<VideoMatchReason>,
+}
+
+impl ScreeningOutcome for VideoScreenResult {
+    #[inline]
+    fn is_contaminated(&self) -> bool {
+        self.contaminated
+    }
 }
 
 /// Dense temporal window satisfying keyframe consensus.
@@ -285,15 +295,7 @@ impl VideoDecontamIndex {
         };
 
         let mut interner = LabelInterner::default();
-        let mut exact_sorted: Vec<VideoExactWriteEntry> =
-            Vec::with_capacity(self.exact_sha256.len());
-        for (&digest, label) in &self.exact_sha256 {
-            exact_sorted.push(VideoExactWriteEntry {
-                digest,
-                label_id: interner.intern(label)?,
-            });
-        }
-        exact_sorted.sort_unstable_by_key(|e| e.digest);
+        let exact_sorted = intern_and_sort_sha256(&self.exact_sha256, &mut interner)?;
 
         let metadata = VideoIndexMetadata {
             labels: interner.into_labels(),
@@ -303,6 +305,15 @@ impl VideoDecontamIndex {
         };
 
         write_vddecn_file(&dir.join(VIDEO_CONTAINER_FILE), &exact_sorted, &metadata)
+    }
+}
+
+impl DecontamScreener for VideoDecontamIndex {
+    type Sample = VideoSample;
+    type Outcome = VideoScreenResult;
+
+    fn screen_sample(&self, sample: &VideoSample) -> Result<VideoScreenResult> {
+        self.screen(sample)
     }
 }
 

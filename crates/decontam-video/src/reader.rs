@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use decontam_audio::MmapAudioIndex;
 use decontam_core::{
-    binary_search_sha256, read_le_u32, sha256_bytes, DecontamError, MappedContainer,
-    MmapIndexReader, Result,
+    binary_search_sha256, read_le_u32, sha256_bytes, validate_label_id_section, DecontamScreener,
+    MappedContainer, MmapIndexReader, Result,
 };
 use decontam_text::TextDecontamIndex;
 use decontam_vision::{MmapVisionIndex, VisionMatchReason};
@@ -64,18 +64,7 @@ impl VddecnReader {
 
         let bytes = container.bytes();
         let num_labels = container.metadata().labels.len();
-        let sec = &bytes[exact_labels.clone()];
-        for i in 0..count {
-            let lid = read_le_u32(sec, i) as usize;
-            if lid >= num_labels {
-                return Err(DecontamError::InvalidIndex {
-                    path: path_ref.to_path_buf(),
-                    reason: format!(
-                        "exact_labels[{i}] label_id {lid} out of bounds (labels.len() = {num_labels})"
-                    ),
-                });
-            }
-        }
+        validate_label_id_section(bytes, &exact_labels, "exact_labels", num_labels, path_ref)?;
 
         Ok(Self {
             container,
@@ -261,5 +250,14 @@ impl MmapVideoIndex {
     /// Screen a batch of videos in parallel using Rayon.
     pub fn screen_batch(&self, samples: &[VideoSample]) -> Result<Vec<VideoScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
+    }
+}
+
+impl DecontamScreener for MmapVideoIndex {
+    type Sample = VideoSample;
+    type Outcome = VideoScreenResult;
+
+    fn screen_sample(&self, sample: &VideoSample) -> Result<VideoScreenResult> {
+        self.screen(sample)
     }
 }

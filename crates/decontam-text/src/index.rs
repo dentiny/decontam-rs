@@ -4,7 +4,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::reader::DecnReader;
-use decontam_core::{DecontamError, Result};
+pub use decontam_core::{annotate_monotonic, RowAnnotation};
+use decontam_core::{DecontamError, DecontamScreener, Result, ScreeningOutcome};
 use decontam_norm::{
     hash_str_u64, normalize_repo, normalize_url, DefaultNormalizer, TextNormalizer, TokenizedText,
 };
@@ -70,46 +71,11 @@ pub struct ScreenResult {
     pub index_sha256: String,
 }
 
-/// Non-destructive, row-level annotation state supporting monotonic updates.
-///
-/// Monotonic invariants:
-/// - `excluded == Some(true)` can never be cleared back to `Some(false)` or `None`.
-/// - `passed == Some(false)` can never be promoted back to `Some(true)`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RowAnnotation {
-    pub excluded: Option<bool>,
-    pub passed: Option<bool>,
-}
-
-/// Merge a screening result into an existing [`RowAnnotation`] monotonically.
-///
-/// When `certify_clean` is `true`, rows that are neither previously excluded nor
-/// newly hit are marked `excluded = Some(false)` and `passed = Some(true)` unless
-/// `prev.passed` was already `Some(false)`.
-pub fn annotate_monotonic(
-    prev: RowAnnotation,
-    result: &ScreenResult,
-    certify_clean: bool,
-) -> RowAnnotation {
-    let excluded_true = prev.excluded == Some(true) || result.contaminated;
-    if excluded_true {
-        return RowAnnotation {
-            excluded: Some(true),
-            passed: Some(false),
-        };
+impl ScreeningOutcome for ScreenResult {
+    #[inline]
+    fn is_contaminated(&self) -> bool {
+        self.contaminated
     }
-
-    let excluded = if certify_clean {
-        Some(false)
-    } else {
-        prev.excluded
-    };
-    let passed = match prev.passed {
-        Some(false) => Some(false),
-        _ if certify_clean => Some(true),
-        other => other,
-    };
-    RowAnnotation { excluded, passed }
 }
 
 /// Online read-only `mmap` text decontamination engine.
@@ -314,5 +280,14 @@ impl<N: TextNormalizer> TextDecontamIndex<N> {
             .canaries
             .iter()
             .any(|c| text.contains(c.as_str()))
+    }
+}
+
+impl<N: TextNormalizer> DecontamScreener for TextDecontamIndex<N> {
+    type Sample = Document;
+    type Outcome = ScreenResult;
+
+    fn screen_sample(&self, sample: &Document) -> Result<ScreenResult> {
+        Ok(self.screen(sample, &ScreenOptions::default()))
     }
 }

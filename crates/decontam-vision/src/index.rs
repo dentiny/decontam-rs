@@ -8,7 +8,9 @@ use crate::config::VisionConfig;
 use crate::phash::{compute_dct_phash64, PhashIndex};
 use crate::writer::{write_vdecn_file, VisionWritePayload};
 pub use decontam_core::sha256_bytes;
-use decontam_core::{LabelInterner, Result, VectorIndex};
+use decontam_core::{
+    intern_and_sort_sha256, DecontamScreener, LabelInterner, Result, ScreeningOutcome, VectorIndex,
+};
 
 /// Optional grayscale pixel buffer used to compute `pHash-64` on the fly when no precomputed hash is given.
 #[derive(Debug, Clone)]
@@ -66,6 +68,13 @@ pub enum VisionMatchReason {
 pub struct VisionScreenResult {
     pub contaminated: bool,
     pub reasons: Vec<VisionMatchReason>,
+}
+
+impl ScreeningOutcome for VisionScreenResult {
+    #[inline]
+    fn is_contaminated(&self) -> bool {
+        self.contaminated
+    }
 }
 
 /// Unified 3-layer image decontamination funnel:
@@ -220,12 +229,7 @@ impl VisionDecontamIndex {
     /// Persist all indexed layers atomically to a `.vdecn` file suitable for read-only `mmap` sharing.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
         let mut interner = LabelInterner::default();
-
-        let mut exact_sorted: Vec<([u8; 32], u32)> = Vec::with_capacity(self.exact_sha256.len());
-        for (&digest, label) in &self.exact_sha256 {
-            exact_sorted.push((digest, interner.intern(label)?));
-        }
-        exact_sorted.sort_unstable_by_key(|(d, _)| *d);
+        let exact_sorted = intern_and_sort_sha256(&self.exact_sha256, &mut interner)?;
 
         let mut phash_entries: Vec<(u64, u32)> = Vec::with_capacity(self.phash.len());
         for (hash, label) in self.phash.entries() {
@@ -255,5 +259,14 @@ impl VisionDecontamIndex {
                 labels: interner.into_labels(),
             },
         )
+    }
+}
+
+impl DecontamScreener for VisionDecontamIndex {
+    type Sample = ImageSample;
+    type Outcome = VisionScreenResult;
+
+    fn screen_sample(&self, sample: &ImageSample) -> Result<VisionScreenResult> {
+        self.screen(sample)
     }
 }
