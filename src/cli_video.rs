@@ -1,21 +1,19 @@
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
-use crate::cli_vision::parse_sha256_hex;
+use crate::cli_common::{parse_sha256_hex, read_jsonl_records, run_jsonl_check_batches};
 use decontam_rs::audio::{AudioConfig, AudioSample, EvalAudio};
 use decontam_rs::text::TextDecontamIndex;
 use decontam_rs::video::format::VIDEO_CONTAINER_FILE;
 use decontam_rs::video::{
     EvalVideo, MmapVideoIndex, TemporalKeyframeConfig, VddecnReader, VideoConfig,
-    VideoDecontamIndex, VideoFrame, VideoMatchReason, VideoSample,
+    VideoDecontamIndex, VideoFrame, VideoSample,
 };
 use decontam_rs::vision::{EvalImage, ImageSample, PhashConfig, VectorConfig, VisionConfig};
-use decontam_rs::{DecontamError, Result};
+use decontam_rs::Result;
 
 #[derive(Subcommand)]
 pub enum VideoCommands {
@@ -149,14 +147,6 @@ struct VideoBuildSummary {
 }
 
 #[derive(Serialize)]
-struct VideoCheckRow {
-    line: usize,
-    contaminated: bool,
-    reasons: Vec<VideoMatchReason>,
-    index_sha256: String,
-}
-
-#[derive(Serialize)]
 struct VideoInspectOutput {
     bundle_dir: String,
     sha256: String,
@@ -172,29 +162,14 @@ pub fn run_video(cmd: VideoCommands) -> Result<()> {
         VideoCommands::Build { input, output } => {
             let mut idx = VideoDecontamIndex::new(VideoConfig::default(), None, None, None)?;
 
-            let file = File::open(&input).map_err(|source| DecontamError::Io {
-                path: input.clone(),
-                source,
-            })?;
-            let reader = BufReader::new(file);
-            for line_res in reader.lines() {
-                let line = line_res.map_err(|source| DecontamError::Io {
-                    path: input.clone(),
-                    source,
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let rec: JsonlEvalVideo = serde_json::from_str(trimmed)?;
+            read_jsonl_records(&input, |rec: JsonlEvalVideo| {
                 let sha256 = rec.sha256.as_deref().map(parse_sha256_hex).transpose()?;
 
                 let mut keyframes = Vec::with_capacity(rec.keyframes.len());
                 for kf in rec.keyframes {
-                    let kf_sha = kf.sha256.as_deref().map(parse_sha256_hex).transpose()?;
                     keyframes.push(EvalImage {
                         label: rec.label.clone(),
-                        sha256: kf_sha,
+                        sha256: kf.sha256.as_deref().map(parse_sha256_hex).transpose()?,
                         phash64: kf.phash64,
                         embedding: kf.embedding,
                         ..Default::default()
@@ -218,8 +193,8 @@ pub fn run_video(cmd: VideoCommands) -> Result<()> {
                     keyframes,
                     audio,
                     ..Default::default()
-                })?;
-            }
+                })
+            })?;
 
             idx.save_to_dir(&output)?;
             let manifest = VddecnReader::open(output.join(VIDEO_CONTAINER_FILE))?;
@@ -245,20 +220,11 @@ pub fn run_video(cmd: VideoCommands) -> Result<()> {
             max_hamming,
             cosine_threshold,
         } => {
-            if batch_size == 0 {
-                return Err(DecontamError::InvalidConfig(
-                    "batch_size must be >= 1".to_owned(),
-                ));
-            }
             let cfg = VideoConfig {
                 check_exact_sha256: true,
                 keyframes: Some(TemporalKeyframeConfig {
                     min_matching_frames,
-                    window_ms: if window_ms == 0 {
-                        None
-                    } else {
-                        Some(window_ms)
-                    },
+                    window_ms: (window_ms > 0).then_some(window_ms),
                     vision: VisionConfig {
                         check_exact_sha256: true,
                         phash: Some(PhashConfig {
@@ -269,140 +235,50 @@ pub fn run_video(cmd: VideoCommands) -> Result<()> {
                 }),
                 audio: Some(AudioConfig::default()),
             };
-
-            let attached_text = match text_index {
-                Some(p) => Some(Arc::new(TextDecontamIndex::open(p)?)),
-                None => None,
-            };
+            let attached_text = text_index
+                .map(|p| TextDecontamIndex::open(p).map(Arc::new))
+                .transpose()?;
             let idx = MmapVideoIndex::open(&index, cfg, attached_text)?;
 
-            let in_file = File::open(&input).map_err(|source| DecontamError::Io {
-                path: input.clone(),
-                source,
-            })?;
-            let reader = BufReader::new(in_file);
-
-            let out_path_for_err = output.clone().unwrap_or_else(|| PathBuf::from("<stdout>"));
-            let mut writer: Box<dyn Write> = match &output {
-                Some(path) => {
-                    let f = File::create(path).map_err(|source| DecontamError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                    Box::new(BufWriter::new(f))
-                }
-                None => Box::new(BufWriter::new(io::stdout().lock())),
-            };
-
-            let mut total = 0usize;
-            let mut contaminated = 0usize;
-            let mut batch_samples: Vec<VideoSample> = Vec::with_capacity(batch_size);
-            let mut batch_lines: Vec<usize> = Vec::with_capacity(batch_size);
-
-            let flush_batch = |samples: &mut Vec<VideoSample>,
-                               lines: &mut Vec<usize>,
-                               writer: &mut Box<dyn Write>,
-                               contaminated: &mut usize|
-             -> Result<()> {
-                if samples.is_empty() {
-                    return Ok(());
-                }
-                let results = idx.screen_batch(samples)?;
-                for (line_no, res) in lines.iter().zip(results) {
-                    if res.contaminated {
-                        *contaminated += 1;
+            run_jsonl_check_batches(
+                &input,
+                output.as_deref(),
+                batch_size,
+                idx.index_sha256(),
+                |rec: JsonlVideoSample| {
+                    let sha256 = rec.sha256.as_deref().map(parse_sha256_hex).transpose()?;
+                    let mut keyframes = Vec::with_capacity(rec.keyframes.len());
+                    for kf in rec.keyframes {
+                        keyframes.push(VideoFrame {
+                            timestamp_ms: kf.timestamp_ms,
+                            image: ImageSample {
+                                sha256: kf.sha256.as_deref().map(parse_sha256_hex).transpose()?,
+                                phash64: kf.phash64,
+                                embedding: kf.embedding,
+                                ..Default::default()
+                            },
+                        });
                     }
-                    let row = VideoCheckRow {
-                        line: *line_no,
-                        contaminated: res.contaminated,
-                        reasons: res.reasons,
-                        index_sha256: idx.index_sha256().to_owned(),
-                    };
-                    serde_json::to_writer(&mut *writer, &row)?;
-                    writer
-                        .write_all(b"\n")
-                        .map_err(|source| DecontamError::Io {
-                            path: out_path_for_err.clone(),
-                            source,
-                        })?;
-                }
-                samples.clear();
-                lines.clear();
-                Ok(())
-            };
-
-            for (i, line_res) in reader.lines().enumerate() {
-                let line = line_res.map_err(|source| DecontamError::Io {
-                    path: input.clone(),
-                    source,
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let rec: JsonlVideoSample = serde_json::from_str(trimmed)?;
-                let sha256 = rec.sha256.as_deref().map(parse_sha256_hex).transpose()?;
-
-                let mut keyframes = Vec::with_capacity(rec.keyframes.len());
-                for kf in rec.keyframes {
-                    let kf_sha = kf.sha256.as_deref().map(parse_sha256_hex).transpose()?;
-                    keyframes.push(VideoFrame {
-                        timestamp_ms: kf.timestamp_ms,
-                        image: ImageSample {
-                            sha256: kf_sha,
-                            phash64: kf.phash64,
-                            embedding: kf.embedding,
+                    let audio = match rec.audio {
+                        Some(a) => Some(AudioSample {
+                            sha256: a.sha256.as_deref().map(parse_sha256_hex).transpose()?,
+                            fingerprints: a.fingerprints,
+                            embedding: a.embedding,
+                            transcript: a.transcript,
                             ..Default::default()
-                        },
-                    });
-                }
-
-                let audio = match rec.audio {
-                    Some(a) => Some(AudioSample {
-                        sha256: a.sha256.as_deref().map(parse_sha256_hex).transpose()?,
-                        fingerprints: a.fingerprints,
-                        embedding: a.embedding,
-                        transcript: a.transcript,
+                        }),
+                        None => None,
+                    };
+                    Ok(VideoSample {
+                        sha256,
+                        keyframes,
+                        audio,
                         ..Default::default()
-                    }),
-                    None => None,
-                };
-
-                batch_samples.push(VideoSample {
-                    sha256,
-                    keyframes,
-                    audio,
-                    ..Default::default()
-                });
-                batch_lines.push(i + 1);
-                total += 1;
-
-                if batch_samples.len() >= batch_size {
-                    flush_batch(
-                        &mut batch_samples,
-                        &mut batch_lines,
-                        &mut writer,
-                        &mut contaminated,
-                    )?;
-                }
-            }
-            flush_batch(
-                &mut batch_samples,
-                &mut batch_lines,
-                &mut writer,
-                &mut contaminated,
-            )?;
-            writer.flush().map_err(|source| DecontamError::Io {
-                path: out_path_for_err,
-                source,
-            })?;
-
-            eprintln!(
-                "screened={total} contaminated={contaminated} clean={} index_sha256={}",
-                total - contaminated,
-                idx.index_sha256()
-            );
-            Ok(())
+                    })
+                },
+                |samples| idx.screen_batch(samples),
+                |res| res.reasons,
+            )
         }
 
         VideoCommands::Inspect { index } => {

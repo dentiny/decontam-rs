@@ -1,9 +1,8 @@
 mod cli_audio;
+mod cli_common;
 mod cli_video;
 mod cli_vision;
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,20 +10,20 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use cli_audio::{run_audio, AudioCommands};
+use cli_common::{read_jsonl_records, run_jsonl_check_batches};
 use cli_video::{run_video, VideoCommands};
 use cli_vision::{run_vision, VisionCommands};
-
 use decontam_rs::text::{
-    BuilderConfig, DecnReader, Document, EvalItem, MatchReason, NgramConfig, ScreenOptions,
-    ShortItemConfig, TextDecontamIndex, TextIndexBuilder, WrappedParagraphConfig,
+    BuilderConfig, DecnReader, Document, EvalItem, NgramConfig, ScreenOptions, ShortItemConfig,
+    TextDecontamIndex, TextIndexBuilder, WrappedParagraphConfig,
 };
-use decontam_rs::{DecontamError, Result};
+use decontam_rs::Result;
 
 #[derive(Parser)]
 #[command(
     name = "decontam",
     version,
-    about = "Fast, mmap-backed benchmark decontamination CLI"
+    about = "Fast, mmap-backed multimodal benchmark decontamination CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -137,14 +136,6 @@ enum Commands {
 }
 
 #[derive(Serialize)]
-struct CheckOutputRow {
-    line: usize,
-    contaminated: bool,
-    reasons: Vec<MatchReason>,
-    index_sha256: String,
-}
-
-#[derive(Serialize)]
 struct InspectOutput {
     path: String,
     sha256: String,
@@ -191,47 +182,25 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let cfg = BuilderConfig {
                 ngram: NgramConfig { order: ngram_order },
-                wrapped_paragraph: if no_wrapped {
-                    None
-                } else {
-                    Some(WrappedParagraphConfig {
-                        window_chars: wrapped_window,
-                        stride_chars: wrapped_stride,
-                        max_doc_freq: wrapped_max_doc_freq,
-                    })
-                },
-                short_item: if no_short {
-                    None
-                } else {
-                    Some(ShortItemConfig {
-                        min_chars: short_min_chars,
-                        max_doc_freq: short_max_doc_freq,
-                    })
-                },
+                wrapped_paragraph: (!no_wrapped).then_some(WrappedParagraphConfig {
+                    window_chars: wrapped_window,
+                    stride_chars: wrapped_stride,
+                    max_doc_freq: wrapped_max_doc_freq,
+                }),
+                short_item: (!no_short).then_some(ShortItemConfig {
+                    min_chars: short_min_chars,
+                    max_doc_freq: short_max_doc_freq,
+                }),
             };
 
             let mut builder = TextIndexBuilder::new(cfg)?;
             for pat in &holdout_patterns {
                 builder.add_holdout_pattern(pat);
             }
-
-            let file = File::open(&input).map_err(|source| DecontamError::Io {
-                path: input.clone(),
-                source,
-            })?;
-            let reader = BufReader::new(file);
-            for line_res in reader.lines() {
-                let line = line_res.map_err(|source| DecontamError::Io {
-                    path: input.clone(),
-                    source,
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let item: EvalItem = serde_json::from_str(trimmed)?;
+            read_jsonl_records(&input, |item: EvalItem| {
                 builder.add_eval_item(&item);
-            }
+                Ok(())
+            })?;
 
             let summary = builder.write_to_path(&output)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -247,113 +216,21 @@ fn run(cli: Cli) -> Result<()> {
             no_short,
             no_wrapped,
         } => {
-            if batch_size == 0 {
-                return Err(DecontamError::InvalidConfig(
-                    "batch_size must be >= 1".to_owned(),
-                ));
-            }
             let idx = TextDecontamIndex::open(&index)?;
             let opts = ScreenOptions {
                 check_holdout_patterns: !no_holdout,
                 check_short_items: !no_short,
                 check_wrapped_paragraphs: !no_wrapped,
             };
-
-            let in_file = File::open(&input).map_err(|source| DecontamError::Io {
-                path: input.clone(),
-                source,
-            })?;
-            let reader = BufReader::new(in_file);
-
-            let out_path_for_err = output.clone().unwrap_or_else(|| PathBuf::from("<stdout>"));
-            let mut writer: Box<dyn Write> = match &output {
-                Some(path) => {
-                    let f = File::create(path).map_err(|source| DecontamError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                    Box::new(BufWriter::new(f))
-                }
-                None => Box::new(BufWriter::new(io::stdout().lock())),
-            };
-
-            let mut total = 0usize;
-            let mut contaminated = 0usize;
-            let mut batch_docs: Vec<Document> = Vec::with_capacity(batch_size);
-            let mut batch_lines: Vec<usize> = Vec::with_capacity(batch_size);
-
-            let flush_batch = |docs: &mut Vec<Document>,
-                               lines: &mut Vec<usize>,
-                               writer: &mut Box<dyn Write>,
-                               contaminated: &mut usize|
-             -> Result<()> {
-                if docs.is_empty() {
-                    return Ok(());
-                }
-                let results = idx.screen_batch(docs, &opts);
-                for (line_no, res) in lines.iter().zip(results) {
-                    if res.contaminated {
-                        *contaminated += 1;
-                    }
-                    let row = CheckOutputRow {
-                        line: *line_no,
-                        contaminated: res.contaminated,
-                        reasons: res.reasons,
-                        index_sha256: res.index_sha256,
-                    };
-                    serde_json::to_writer(&mut *writer, &row)?;
-                    writer
-                        .write_all(b"\n")
-                        .map_err(|source| DecontamError::Io {
-                            path: out_path_for_err.clone(),
-                            source,
-                        })?;
-                }
-                docs.clear();
-                lines.clear();
-                Ok(())
-            };
-
-            for (i, line_res) in reader.lines().enumerate() {
-                let line = line_res.map_err(|source| DecontamError::Io {
-                    path: input.clone(),
-                    source,
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let doc: Document = serde_json::from_str(trimmed)?;
-                batch_docs.push(doc);
-                batch_lines.push(i + 1);
-                total += 1;
-
-                if batch_docs.len() >= batch_size {
-                    flush_batch(
-                        &mut batch_docs,
-                        &mut batch_lines,
-                        &mut writer,
-                        &mut contaminated,
-                    )?;
-                }
-            }
-            flush_batch(
-                &mut batch_docs,
-                &mut batch_lines,
-                &mut writer,
-                &mut contaminated,
-            )?;
-            writer.flush().map_err(|source| DecontamError::Io {
-                path: out_path_for_err,
-                source,
-            })?;
-
-            eprintln!(
-                "screened={total} contaminated={contaminated} clean={} index_sha256={}",
-                total - contaminated,
-                idx.index_sha256()
-            );
-            Ok(())
+            run_jsonl_check_batches(
+                &input,
+                output.as_deref(),
+                batch_size,
+                idx.index_sha256(),
+                |doc: Document| Ok(doc),
+                |docs| Ok(idx.screen_batch(docs, &opts)),
+                |res| res.reasons,
+            )
         }
 
         Commands::Inspect { index } => {

@@ -1,15 +1,14 @@
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
+use crate::cli_common::{parse_sha256_hex, read_jsonl_records, run_jsonl_check_batches};
 use decontam_rs::vision::{
     EvalImage, ImageSample, MmapVisionIndex, PhashConfig, VdecnReader, VectorConfig, VisionConfig,
-    VisionDecontamIndex, VisionMatchReason,
+    VisionDecontamIndex,
 };
-use decontam_rs::{DecontamError, Result};
+use decontam_rs::Result;
 
 #[derive(Subcommand)]
 pub enum VisionCommands {
@@ -112,14 +111,6 @@ struct VisionBuildSummary {
 }
 
 #[derive(Serialize)]
-struct VisionCheckRow {
-    line: usize,
-    contaminated: bool,
-    reasons: Vec<VisionMatchReason>,
-    index_sha256: String,
-}
-
-#[derive(Serialize)]
 struct VisionInspectOutput {
     path: String,
     sha256: String,
@@ -129,35 +120,6 @@ struct VisionInspectOutput {
     vector_count: u64,
     unique_labels: usize,
     eval_image_count: u64,
-}
-
-pub(crate) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
-    let trimmed = hex.trim();
-    if trimmed.len() != 64 {
-        return Err(DecontamError::InvalidConfig(format!(
-            "sha256 hex string must be 64 characters, got {}",
-            trimmed.len()
-        )));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = decode_hex_nibble(bytes[i * 2])?;
-        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn decode_hex_nibble(b: u8) -> Result<u8> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(DecontamError::InvalidConfig(format!(
-            "invalid hex character 0x{b:02x} in sha256"
-        ))),
-    }
 }
 
 pub fn run_vision(cmd: VisionCommands) -> Result<()> {
@@ -171,34 +133,12 @@ pub fn run_vision(cmd: VisionCommands) -> Result<()> {
         } => {
             let cfg = VisionConfig {
                 check_exact_sha256: !no_exact,
-                phash: if no_phash {
-                    None
-                } else {
-                    Some(PhashConfig::default())
-                },
-                vector: if no_vector {
-                    None
-                } else {
-                    Some(VectorConfig::default())
-                },
+                phash: (!no_phash).then(PhashConfig::default),
+                vector: (!no_vector).then(VectorConfig::default),
             };
             let mut idx = VisionDecontamIndex::new(cfg, None)?;
 
-            let file = File::open(&input).map_err(|source| DecontamError::Io {
-                path: input.clone(),
-                source,
-            })?;
-            let reader = BufReader::new(file);
-            for line_res in reader.lines() {
-                let line = line_res.map_err(|source| DecontamError::Io {
-                    path: input.clone(),
-                    source,
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let rec: JsonlEvalImage = serde_json::from_str(trimmed)?;
+            read_jsonl_records(&input, |rec: JsonlEvalImage| {
                 let sha256 = rec.sha256.as_deref().map(parse_sha256_hex).transpose()?;
                 idx.add_eval_image(&EvalImage {
                     label: rec.label,
@@ -206,8 +146,8 @@ pub fn run_vision(cmd: VisionCommands) -> Result<()> {
                     phash64: rec.phash64,
                     embedding: rec.embedding,
                     ..Default::default()
-                })?;
-            }
+                })
+            })?;
 
             idx.save_to_path(&output)?;
             let summary = VisionBuildSummary {
@@ -231,129 +171,32 @@ pub fn run_vision(cmd: VisionCommands) -> Result<()> {
             no_phash,
             no_vector,
         } => {
-            if batch_size == 0 {
-                return Err(DecontamError::InvalidConfig(
-                    "batch_size must be >= 1".to_owned(),
-                ));
-            }
             let cfg = VisionConfig {
                 check_exact_sha256: !no_exact,
-                phash: if no_phash {
-                    None
-                } else {
-                    Some(PhashConfig {
-                        max_hamming_distance: max_hamming,
-                    })
-                },
-                vector: if no_vector {
-                    None
-                } else {
-                    Some(VectorConfig { cosine_threshold })
-                },
+                phash: (!no_phash).then_some(PhashConfig {
+                    max_hamming_distance: max_hamming,
+                }),
+                vector: (!no_vector).then_some(VectorConfig { cosine_threshold }),
             };
             let idx = MmapVisionIndex::open(&index, cfg)?;
 
-            let in_file = File::open(&input).map_err(|source| DecontamError::Io {
-                path: input.clone(),
-                source,
-            })?;
-            let reader = BufReader::new(in_file);
-
-            let out_path_for_err = output.clone().unwrap_or_else(|| PathBuf::from("<stdout>"));
-            let mut writer: Box<dyn Write> = match &output {
-                Some(path) => {
-                    let f = File::create(path).map_err(|source| DecontamError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                    Box::new(BufWriter::new(f))
-                }
-                None => Box::new(BufWriter::new(io::stdout().lock())),
-            };
-
-            let mut total = 0usize;
-            let mut contaminated = 0usize;
-            let mut batch_samples: Vec<ImageSample> = Vec::with_capacity(batch_size);
-            let mut batch_lines: Vec<usize> = Vec::with_capacity(batch_size);
-
-            let flush_batch = |samples: &mut Vec<ImageSample>,
-                               lines: &mut Vec<usize>,
-                               writer: &mut Box<dyn Write>,
-                               contaminated: &mut usize|
-             -> Result<()> {
-                if samples.is_empty() {
-                    return Ok(());
-                }
-                let results = idx.screen_batch(samples)?;
-                for (line_no, res) in lines.iter().zip(results) {
-                    if res.contaminated {
-                        *contaminated += 1;
-                    }
-                    let row = VisionCheckRow {
-                        line: *line_no,
-                        contaminated: res.contaminated,
-                        reasons: res.reasons,
-                        index_sha256: idx.index_sha256().to_owned(),
-                    };
-                    serde_json::to_writer(&mut *writer, &row)?;
-                    writer
-                        .write_all(b"\n")
-                        .map_err(|source| DecontamError::Io {
-                            path: out_path_for_err.clone(),
-                            source,
-                        })?;
-                }
-                samples.clear();
-                lines.clear();
-                Ok(())
-            };
-
-            for (i, line_res) in reader.lines().enumerate() {
-                let line = line_res.map_err(|source| DecontamError::Io {
-                    path: input.clone(),
-                    source,
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let rec: JsonlImageSample = serde_json::from_str(trimmed)?;
-                let sha256 = rec.sha256.as_deref().map(parse_sha256_hex).transpose()?;
-                batch_samples.push(ImageSample {
-                    sha256,
-                    phash64: rec.phash64,
-                    embedding: rec.embedding,
-                    ..Default::default()
-                });
-                batch_lines.push(i + 1);
-                total += 1;
-
-                if batch_samples.len() >= batch_size {
-                    flush_batch(
-                        &mut batch_samples,
-                        &mut batch_lines,
-                        &mut writer,
-                        &mut contaminated,
-                    )?;
-                }
-            }
-            flush_batch(
-                &mut batch_samples,
-                &mut batch_lines,
-                &mut writer,
-                &mut contaminated,
-            )?;
-            writer.flush().map_err(|source| DecontamError::Io {
-                path: out_path_for_err,
-                source,
-            })?;
-
-            eprintln!(
-                "screened={total} contaminated={contaminated} clean={} index_sha256={}",
-                total - contaminated,
-                idx.index_sha256()
-            );
-            Ok(())
+            run_jsonl_check_batches(
+                &input,
+                output.as_deref(),
+                batch_size,
+                idx.index_sha256(),
+                |rec: JsonlImageSample| {
+                    let sha256 = rec.sha256.as_deref().map(parse_sha256_hex).transpose()?;
+                    Ok(ImageSample {
+                        sha256,
+                        phash64: rec.phash64,
+                        embedding: rec.embedding,
+                        ..Default::default()
+                    })
+                },
+                |samples| idx.screen_batch(samples),
+                |res| res.reasons,
+            )
         }
 
         VisionCommands::Inspect { index } => {
