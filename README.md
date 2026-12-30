@@ -1,9 +1,10 @@
 # decontam-rs
 
-Fast, fail-closed **text and vision** benchmark decontamination library and CLI in Rust.
+Fast, fail-closed **text, vision, and audio** benchmark decontamination library and CLI in Rust.
 
 - **Text**: compiles evaluation / holdout corpora into a compact, sorted `.decn` binary index so multiple worker processes on the same host share a single read-only copy through OS Page Cache and screen documents in parallel.
-- **Vision**: screens images through a 3-layer funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming search with 4-band Multi-Index Hashing), and contiguous L2-normalized semantic vector cosine similarity.
+- **Vision**: screens images through a 3-layer funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming search with 4-band Multi-Index Hashing), and contiguous L2-normalized semantic vector cosine similarity — backed by read-only `mmap` `.vdecn` indexes.
+- **Audio**: screens audio clips through a 4-layer funnel — exact byte SHA-256, pure-Rust FFT Haitsma-Kalker acoustic sub-fingerprints with Shazam-style time-offset voting, L2-normalized audio embeddings, and an ASR transcript bridge into the `.decn` text engine.
 
 ## Text Decontamination: How It Works
 
@@ -85,6 +86,18 @@ Unlike text, raw image bytes change completely on JPEG re-encoding, resizing, or
 ### `.vdecn` Persistence & Multi-Process `mmap` Sharing
 - `VisionDecontamIndex::save_to_path` atomically writes a `.vdecn` (`VDECN001`) binary index with string-interned labels (`u32` IDs), sorted 32-byte SHA-256 digests, `u64` pHashes, and row-major L2-normalized `f32` vectors.
 - `MmapVisionIndex::open` maps `.vdecn` read-only with fail-closed validation and runs SHA-256 binary search, `POPCNT` pHash scanning, and `f32` dot products directly over OS Page Cache without copying embeddings onto the heap.
+
+## Audio Decontamination: How It Works
+
+Unlike static images, audio is a time-series waveform where a short benchmark utterance may be embedded anywhere inside a long recording, or re-spoken by a different speaker. `AudioDecontamIndex` runs a **4-layer funnel**:
+
+1. **Layer 1: Exact Byte SHA-256** — `O(1)` verbatim file copy detection.
+2. **Layer 2: Pure-Rust Acoustic Sub-Fingerprinting (`AcousticFingerprintIndex`)**
+   - Linearly resamples mono PCM to `16 kHz`, applies Hann-windowed `512`-sample frames (`256`-sample hop = 16 ms), runs an in-place radix-2 Cooley-Tukey FFT, and aggregates power across 33 log-spaced bands (`300..7500 Hz`).
+   - Computes Haitsma-Kalker second-order energy differences `(E[t][b] - E[t][b+1]) - (E[t-1][b] - E[t-1][b+1]) > 0` (`1 u32` per frame) — mathematically invariant to uniform volume scaling and resilient to lossy re-encoding and mild noise.
+   - Indexes each `u32` by its two 16-bit halves, votes on `offset = query_frame - eval_frame` (Shazam-style alignment to catch sub-clips embedded inside long audio), and verifies contiguous windows with `POPCNT` Bit-Error Rate (`BER <= max_bit_error_rate`).
+3. **Layer 3: Semantic Audio Vector Cosine Similarity** — reuses `VectorIndex` for CLAP / WavLM / Whisper encoder embeddings.
+4. **Layer 4: ASR Transcript Bridge** — optionally attaches an `Arc<TextDecontamIndex>` so speech transcripts pass directly through the `.decn` 13-gram / short-item / wrapped-paragraph text engine, catching re-recorded speech even when the raw waveform is completely different.
 
 ## CLI Quickstart
 
@@ -173,6 +186,29 @@ index.add_eval_image(&EvalImage {
 
 let result = index.screen(&ImageSample {
     embedding: Some(vec![0.79, 0.61, 0.05, 0.0]),
+    ..Default::default()
+})?;
+assert!(result.contaminated);
+```
+
+### Audio
+
+```rust
+use std::sync::Arc;
+use decontam_rs::audio::{AudioConfig, AudioDecontamIndex, AudioSample, EvalAudio, PcmAudio};
+use decontam_rs::text::TextDecontamIndex;
+
+let text_idx = Arc::new(TextDecontamIndex::open("bench.decn")?);
+let mut index = AudioDecontamIndex::new(AudioConfig::default(), Some(4), Some(text_idx))?;
+index.add_eval_audio(&EvalAudio {
+    label: "librispeech_001".into(),
+    pcm: Some(PcmAudio { samples: eval_pcm, sample_rate: 16_000 }),
+    embedding: Some(vec![0.8, 0.6, 0.0, 0.0]),
+    ..Default::default()
+})?;
+
+let result = index.screen(&AudioSample {
+    transcript: Some("re-spoken benchmark utterance...".into()),
     ..Default::default()
 })?;
 assert!(result.contaminated);
