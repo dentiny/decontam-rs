@@ -1,12 +1,9 @@
-use std::sync::Arc;
-
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
-};
-use arrow_schema::{DataType, Field, Schema};
-use decontam_core::{DecontamError, Result};
+use arrow_array::RecordBatch;
+use decontam_core::Result;
 use decontam_text::{DocumentRef, ScreenOptions, TextDecontamIndex};
 use rayon::prelude::*;
+
+use crate::columns::{append_decontam_columns, StringColumnView};
 
 /// Column-mapping configuration for screening a text Arrow [`RecordBatch`].
 #[derive(Debug, Clone)]
@@ -40,50 +37,6 @@ impl Default for TextBatchConfig {
             reasons_col: "decontam_reasons".to_owned(),
             index_sha256_col: Some("decontam_index_sha256".to_owned()),
             options: ScreenOptions::default(),
-        }
-    }
-}
-
-/// Zero-copy borrowed view over Arrow `Utf8`, `LargeUtf8`, or `Utf8View` columns.
-enum StringColumnView<'a> {
-    Utf8(&'a StringArray),
-    LargeUtf8(&'a LargeStringArray),
-    Utf8View(&'a StringViewArray),
-}
-
-impl<'a> StringColumnView<'a> {
-    fn from_batch(batch: &'a RecordBatch, col_name: &str) -> Result<Self> {
-        let col = batch.column_by_name(col_name).ok_or_else(|| {
-            DecontamError::InvalidConfig(format!("missing Arrow column {col_name:?}"))
-        })?;
-        match col.data_type() {
-            DataType::Utf8 => Ok(Self::Utf8(
-                col.as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("Utf8 downcast"),
-            )),
-            DataType::LargeUtf8 => Ok(Self::LargeUtf8(
-                col.as_any()
-                    .downcast_ref::<LargeStringArray>()
-                    .expect("LargeUtf8 downcast"),
-            )),
-            DataType::Utf8View => Ok(Self::Utf8View(
-                col.as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .expect("Utf8View downcast"),
-            )),
-            other => Err(DecontamError::InvalidConfig(format!(
-                "column {col_name:?} must be Utf8, LargeUtf8, or Utf8View; got {other:?}"
-            ))),
-        }
-    }
-
-    #[inline]
-    fn get(&self, row: usize) -> Option<&'a str> {
-        match self {
-            Self::Utf8(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
-            Self::LargeUtf8(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
-            Self::Utf8View(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
         }
     }
 }
@@ -130,47 +83,27 @@ pub fn screen_text_batch(
         })
         .collect();
 
-    let contaminated_arr = BooleanArray::from_iter(row_results.iter().map(|(c, _)| Some(*c)));
-    let reasons_arr = StringArray::from_iter_values(row_results.iter().map(|(_, r)| r.as_str()));
-
-    let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
-    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-
-    fields.push(Arc::new(Field::new(
+    append_decontam_columns(
+        batch,
+        &row_results,
         &cfg.contaminated_col,
-        DataType::Boolean,
-        false,
-    )));
-    columns.push(Arc::new(contaminated_arr));
-
-    fields.push(Arc::new(Field::new(
         &cfg.reasons_col,
-        DataType::Utf8,
-        false,
-    )));
-    columns.push(Arc::new(reasons_arr));
-
-    if let Some(sha_col) = &cfg.index_sha256_col {
-        let sha = index.index_sha256();
-        let sha_arr = StringArray::from_iter_values(std::iter::repeat_n(sha, num_rows));
-        fields.push(Arc::new(Field::new(sha_col, DataType::Utf8, false)));
-        columns.push(Arc::new(sha_arr));
-    }
-
-    let out_schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        batch.schema().metadata().clone(),
-    ));
-    RecordBatch::try_new(out_schema, columns)
-        .map_err(|err| DecontamError::InvalidConfig(format!("failed to build output batch: {err}")))
+        cfg.index_sha256_col.as_deref(),
+        index.index_sha256(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{BooleanArray, LargeStringArray, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use decontam_core::DecontamError;
+    use decontam_text::{BuilderConfig, EvalItem, NgramConfig, TextIndexBuilder};
     use tempfile::tempdir;
 
     use super::*;
-    use decontam_text::{BuilderConfig, EvalItem, NgramConfig, TextIndexBuilder};
 
     #[test]
     fn screens_large_utf8_batch_zero_copy_and_preserves_original_columns() {
@@ -198,14 +131,14 @@ mod tests {
         let text_arr = Arc::new(LargeStringArray::from(vec![
             Some("Clean Rust programming guide."),
             Some("Copied: satellite orbits Mars at an altitude of four hundred kilometers."),
-            None, // null text with matching URL
+            None,
         ]));
         let url_arr = Arc::new(StringArray::from(vec![
             Some("https://doc.rust-lang.org"),
             None,
             Some("http://www.eval.example.org/q1/"),
         ]));
-        let batch = RecordBatch::try_new(schema, vec![text_arr.clone(), url_arr.clone()]).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![text_arr, url_arr]).unwrap();
 
         let cfg = TextBatchConfig {
             url_col: Some("url".to_owned()),
@@ -213,7 +146,6 @@ mod tests {
         };
         let out = screen_text_batch(&index, &batch, &cfg).unwrap();
         assert_eq!(out.num_rows(), 3);
-        // Original columns preserved zero-copy (exact same Arc pointers!)
         assert!(Arc::ptr_eq(out.column(0), batch.column(0)));
         assert!(Arc::ptr_eq(out.column(1), batch.column(1)));
 

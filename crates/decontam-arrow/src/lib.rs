@@ -1,13 +1,17 @@
-//! Zero-copy Apache Arrow `RecordBatch` decontamination adapters (`decontam-arrow`).
+//! Zero-copy Apache Arrow `RecordBatch` decontamination adapters (`decontam-arrow`)
+//! covering all four modalities: **text, vision, audio, and video** (zero Parquet dependencies).
 //!
-//! Operates directly on Arrow columnar arrays (`StringArray`, `LargeStringArray`,
-//! `StringViewArray`, `FixedSizeBinaryArray`, `UInt64Array`, `FixedSizeListArray<Float32>`)
-//! without any Parquet dependency. All original columns are preserved zero-copy via
-//! `Arc::clone` while lightweight `contaminated`, `decontam_reasons`, and optional
-//! `decontam_index_sha256` columns are appended.
+//! All original columns are preserved zero-copy via `Arc::clone` while lightweight
+//! `contaminated` (`BooleanArray`), `decontam_reasons` (`StringArray`), and optional
+//! `decontam_index_sha256` (`StringArray`) columns are appended.
 
+pub mod audio;
+mod columns;
 pub mod text;
+pub mod video;
 pub mod vision;
 
+pub use audio::{screen_audio_batch, AudioBatchConfig};
 pub use text::{screen_text_batch, TextBatchConfig};
+pub use video::{screen_video_batch, VideoBatchConfig};
 pub use vision::{screen_vision_batch, VisionBatchConfig};

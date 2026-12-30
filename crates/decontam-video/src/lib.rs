@@ -10,6 +10,7 @@ mod writer;
 
 pub use config::{TemporalKeyframeConfig, VideoConfig};
 pub use index::{
-    EvalVideo, VideoDecontamIndex, VideoFrame, VideoMatchReason, VideoSample, VideoScreenResult,
+    find_temporal_consensus, EvalVideo, TemporalConsensus, VideoDecontamIndex, VideoFrame,
+    VideoMatchReason, VideoSample, VideoScreenResult,
 };
 pub use reader::{MmapVideoIndex, VddecnReader};
