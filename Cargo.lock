@@ -203,6 +203,7 @@ dependencies = [
  "decontam-core",
  "decontam-norm",
  "decontam-text",
+ "decontam-video",
  "decontam-vision",
  "serde",
  "serde_json",
@@ -219,6 +220,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "decontam-video"
+version = "0.1.0"
+dependencies = [
+ "decontam-audio",
+ "decontam-core",
+ "decontam-text",
+ "decontam-vision",
+ "rayon",
+ "serde",
 ]
 
 [[package]]

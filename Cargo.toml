@@ -6,6 +6,7 @@ members = [
     "crates/decontam-text",
     "crates/decontam-vision",
     "crates/decontam-audio",
+    "crates/decontam-video",
 ]
 resolver = "2"
 
@@ -31,6 +32,7 @@ decontam-norm = { path = "crates/decontam-norm" }
 decontam-text = { path = "crates/decontam-text" }
 decontam-vision = { path = "crates/decontam-vision" }
 decontam-audio = { path = "crates/decontam-audio" }
+decontam-video = { path = "crates/decontam-video" }
 
 [package]
 name = "decontam-rs"
@@ -56,6 +58,7 @@ decontam-audio.workspace = true
 decontam-core.workspace = true
 decontam-norm.workspace = true
 decontam-text.workspace = true
+decontam-video.workspace = true
 decontam-vision.workspace = true
 serde.workspace = true
 serde_json.workspace = true
