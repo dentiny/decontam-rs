@@ -8,6 +8,7 @@ pub mod format;
 mod long_text;
 mod misc;
 mod short_text;
+mod writer;
 
 pub use builder::TextIndexBuilder;
 pub use config::{
