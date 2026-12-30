@@ -2,13 +2,35 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use decontam_core::{DecontamError, Result};
+use decontam_core::{DecontamError, IndexFormat, Result, CONTAINER_HEADER_SIZE};
 
 /// 8-byte magic header identifying a `decontam-rs` v1 mmap text index file.
 pub const MAGIC_V1: &[u8; 8] = b"DECNRS01";
 
 /// Fixed 64-byte header size (multiple of 8 bytes for clean `u64` section alignment).
-pub const HEADER_SIZE: usize = 64;
+pub const HEADER_SIZE: usize = CONTAINER_HEADER_SIZE;
+
+/// Format marker implementing [`IndexFormat`] for `.decn` text containers.
+#[derive(Debug)]
+pub struct TextFormat;
+
+impl IndexFormat for TextFormat {
+    type Header = IndexHeader;
+    type Metadata = IndexMetadata;
+    const TMP_EXTENSION: &'static str = "decn";
+
+    fn encode_header(header: &Self::Header) -> [u8; CONTAINER_HEADER_SIZE] {
+        header.encode()
+    }
+
+    fn decode_header(bytes: &[u8], path: &Path) -> Result<Self::Header> {
+        IndexHeader::decode(bytes, path)
+    }
+
+    fn payload_byte_len(header: &Self::Header) -> Option<u64> {
+        header.total_u64_entries()?.checked_mul(8)
+    }
+}
 
 /// Allowed range of n-gram orders.
 pub const MIN_NGRAM_ORDER: usize = 3;

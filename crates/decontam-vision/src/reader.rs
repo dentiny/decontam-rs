@@ -1,18 +1,15 @@
-use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
-use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 
 use crate::config::VisionConfig;
-use crate::format::{VisionIndexHeader, VisionIndexMetadata, VISION_HEADER_SIZE};
+use crate::format::{VisionFormat, VisionIndexHeader, VisionIndexMetadata, VISION_HEADER_SIZE};
 use crate::index::{ImageSample, VisionMatchReason, VisionScreenResult};
 use crate::phash::{compute_dct_phash64, hamming_distance, PhashMatch};
 use decontam_core::{
-    binary_search_sha256, dot_product_le_f32, hex_encode, l2_normalize, read_le_u32, read_le_u64,
-    sha256_bytes, DecontamError, Result, VectorMatch,
+    binary_search_sha256, dot_product_le_f32, l2_normalize, read_le_u32, read_le_u64, sha256_bytes,
+    DecontamError, MappedContainer, MmapIndexReader, Result, VectorMatch,
 };
 
 #[derive(Debug, Clone)]
@@ -31,104 +28,44 @@ struct VisionSectionRanges {
 /// cosine dot products directly over OS Page Cache without copying embeddings onto the heap.
 #[derive(Debug)]
 pub struct VdecnReader {
-    mmap: Mmap,
-    header: VisionIndexHeader,
+    container: MappedContainer<VisionFormat>,
     ranges: VisionSectionRanges,
-    metadata: VisionIndexMetadata,
-    sha256_hex: String,
+}
+
+impl MmapIndexReader for VdecnReader {
+    type Header = VisionIndexHeader;
+    type Metadata = VisionIndexMetadata;
+
+    fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open(path)
+    }
+
+    #[inline]
+    fn header(&self) -> &VisionIndexHeader {
+        self.container.header()
+    }
+
+    #[inline]
+    fn metadata(&self) -> &VisionIndexMetadata {
+        self.container.metadata()
+    }
+
+    #[inline]
+    fn sha256_hex(&self) -> &str {
+        self.container.sha256_hex()
+    }
 }
 
 impl VdecnReader {
     /// Open and strictly validate a `.vdecn` file via read-only `mmap` (fail-closed).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(|source| DecontamError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-        // SAFETY: `.vdecn` files are opened read-only and published via atomic temp-file rename.
-        let mmap = unsafe {
-            MmapOptions::new()
-                .map(&file)
-                .map_err(|source| DecontamError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-        };
-
-        let bytes = &mmap[..];
-        let header = VisionIndexHeader::decode(bytes, path)?;
-
-        let payload_u64 = header
-            .payload_byte_len()
-            .ok_or_else(|| DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "header payload byte length overflows u64".to_owned(),
-            })?;
-        let payload_len =
-            usize::try_from(payload_u64).map_err(|_| DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "payload byte length exceeds platform usize".to_owned(),
-            })?;
-        let meta_len_off = VISION_HEADER_SIZE.checked_add(payload_len).ok_or_else(|| {
-            DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: "metadata offset overflows usize".to_owned(),
-            }
-        })?;
-        let meta_json_start =
-            meta_len_off
-                .checked_add(4)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "metadata start overflows usize".to_owned(),
-                })?;
-
-        if bytes.len() < meta_json_start {
-            return Err(DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "truncated file: got {} bytes, need at least {meta_json_start}",
-                    bytes.len()
-                ),
-            });
-        }
-
-        let meta_len = u32::from_le_bytes(
-            bytes[meta_len_off..meta_json_start]
-                .try_into()
-                .expect("4-byte slice"),
-        ) as usize;
-        let expected_size =
-            meta_json_start
-                .checked_add(meta_len)
-                .ok_or_else(|| DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: "metadata length overflows usize".to_owned(),
-                })?;
-        if bytes.len() != expected_size {
-            return Err(DecontamError::InvalidIndex {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "file size mismatch: got {} bytes, expected {expected_size}",
-                    bytes.len()
-                ),
-            });
-        }
-
-        let metadata: VisionIndexMetadata =
-            serde_json::from_slice(&bytes[meta_json_start..expected_size]).map_err(|err| {
-                DecontamError::InvalidIndex {
-                    path: path.to_path_buf(),
-                    reason: format!("invalid vision metadata JSON trailer: {err}"),
-                }
-            })?;
-
-        let ranges = compute_vision_ranges(&header);
+        let path_ref = path.as_ref();
+        let container = MappedContainer::<VisionFormat>::open(path_ref)?;
+        let ranges = compute_vision_ranges(container.header());
 
         // Validate every stored label ID is in bounds (fail-closed against corrupted IDs).
-        let num_labels = metadata.labels.len();
+        let bytes = container.bytes();
+        let num_labels = container.metadata().labels.len();
         for (sec_name, range) in [
             ("exact_labels", &ranges.exact_labels),
             ("phash_labels", &ranges.phash_labels),
@@ -139,7 +76,7 @@ impl VdecnReader {
                 let lid = read_le_u32(sec, i) as usize;
                 if lid >= num_labels {
                     return Err(DecontamError::InvalidIndex {
-                        path: path.to_path_buf(),
+                        path: path_ref.to_path_buf(),
                         reason: format!(
                             "{sec_name}[{i}] label_id {lid} out of bounds (labels.len() = {num_labels})"
                         ),
@@ -148,48 +85,41 @@ impl VdecnReader {
             }
         }
 
-        let digest = Sha256::digest(bytes);
-        let sha256_hex = hex_encode(&digest);
-
-        Ok(Self {
-            mmap,
-            header,
-            ranges,
-            metadata,
-            sha256_hex,
-        })
+        Ok(Self { container, ranges })
     }
 
     #[inline]
     pub fn header(&self) -> &VisionIndexHeader {
-        &self.header
+        self.container.header()
     }
 
     #[inline]
     pub fn metadata(&self) -> &VisionIndexMetadata {
-        &self.metadata
+        self.container.metadata()
     }
 
     #[inline]
     pub fn sha256_hex(&self) -> &str {
-        &self.sha256_hex
+        self.container.sha256_hex()
     }
 
     /// Zero-copy binary search in the sorted exact SHA-256 section.
     pub fn query_exact_sha256(&self, digest: &[u8; 32]) -> Option<&str> {
-        let idx = binary_search_sha256(&self.mmap[self.ranges.exact_digests.clone()], digest)?;
-        let lid = read_le_u32(&self.mmap[self.ranges.exact_labels.clone()], idx) as usize;
-        Some(self.metadata.labels[lid].as_str())
+        let bytes = self.container.bytes();
+        let idx = binary_search_sha256(&bytes[self.ranges.exact_digests.clone()], digest)?;
+        let lid = read_le_u32(&bytes[self.ranges.exact_labels.clone()], idx) as usize;
+        Some(self.metadata().labels[lid].as_str())
     }
 
     /// Zero-copy `POPCNT` Hamming scan over the mapped `u64` pHash section.
     pub fn query_phash(&self, query_hash: u64, max_hamming_distance: u32) -> Option<PhashMatch> {
-        let count = self.header.phash_count as usize;
+        let count = self.header().phash_count as usize;
         if count == 0 {
             return None;
         }
-        let hashes_sec = &self.mmap[self.ranges.phash_hashes.clone()];
-        let labels_sec = &self.mmap[self.ranges.phash_labels.clone()];
+        let bytes = self.container.bytes();
+        let hashes_sec = &bytes[self.ranges.phash_hashes.clone()];
+        let labels_sec = &bytes[self.ranges.phash_labels.clone()];
 
         let mut best: Option<(usize, u64, u32)> = None;
         for i in 0..count {
@@ -205,7 +135,7 @@ impl VdecnReader {
         best.map(|(idx, matched_hash, d)| {
             let lid = read_le_u32(labels_sec, idx) as usize;
             PhashMatch {
-                label: self.metadata.labels[lid].clone(),
+                label: self.metadata().labels[lid].clone(),
                 matched_hash,
                 hamming_distance: d,
             }
@@ -219,13 +149,14 @@ impl VdecnReader {
                 "cosine threshold must be in (0.0, 1.0], got {threshold}"
             )));
         }
-        let dim = self.header.embedding_dim as usize;
-        if self.header.vector_count == 0 || dim == 0 {
+        let dim = self.header().embedding_dim as usize;
+        if self.header().vector_count == 0 || dim == 0 {
             return Ok(None);
         }
         let query_unit = l2_normalize(embedding, dim)?;
-        let vec_sec = &self.mmap[self.ranges.vector_data.clone()];
-        let labels_sec = &self.mmap[self.ranges.vector_labels.clone()];
+        let bytes = self.container.bytes();
+        let vec_sec = &bytes[self.ranges.vector_data.clone()];
+        let labels_sec = &bytes[self.ranges.vector_labels.clone()];
         let row_bytes = dim * 4;
 
         let mut best_idx: Option<usize> = None;
@@ -243,7 +174,7 @@ impl VdecnReader {
             Some(idx) if best_sim >= threshold => {
                 let lid = read_le_u32(labels_sec, idx) as usize;
                 Ok(Some(VectorMatch {
-                    label: self.metadata.labels[lid].clone(),
+                    label: self.metadata().labels[lid].clone(),
                     cosine_similarity: best_sim.clamp(-1.0, 1.0),
                 }))
             }

@@ -2,13 +2,35 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use decontam_core::{DecontamError, Result};
+use decontam_core::{DecontamError, IndexFormat, Result, CONTAINER_HEADER_SIZE};
 
 /// 8-byte magic header identifying a `decontam-rs` v1 mmap audio index file.
 pub const AUDIO_MAGIC_V1: &[u8; 8] = b"ADECN001";
 
 /// Fixed 64-byte header size (8-byte aligned).
-pub const AUDIO_HEADER_SIZE: usize = 64;
+pub const AUDIO_HEADER_SIZE: usize = CONTAINER_HEADER_SIZE;
+
+/// Format marker implementing [`IndexFormat`] for `.adecn` audio containers.
+#[derive(Debug)]
+pub struct AudioFormat;
+
+impl IndexFormat for AudioFormat {
+    type Header = AudioIndexHeader;
+    type Metadata = AudioIndexMetadata;
+    const TMP_EXTENSION: &'static str = "adecn";
+
+    fn encode_header(header: &Self::Header) -> [u8; CONTAINER_HEADER_SIZE] {
+        header.encode()
+    }
+
+    fn decode_header(bytes: &[u8], path: &Path) -> Result<Self::Header> {
+        AudioIndexHeader::decode(bytes, path)
+    }
+
+    fn payload_byte_len(header: &Self::Header) -> Option<u64> {
+        header.payload_byte_len()
+    }
+}
 
 /// Size in bytes of one serialized acoustic clip descriptor:
 /// `fp_offset: u64` (8) + `fp_len: u32` (4) + `label_id: u32` (4) = 16 bytes.

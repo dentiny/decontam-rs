@@ -1,14 +1,18 @@
 [package]
 name = "decontam-core"
-description = "Shared error types, binary mmap helpers, label interning, and L2 vector index for decontam-rs."
+description = "Shared error types, container traits, binary mmap helpers, label interning, and L2 vector index for decontam-rs."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+memmap2.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

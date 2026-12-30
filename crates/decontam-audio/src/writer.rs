@@ -1,12 +1,9 @@
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::format::{AudioIndexHeader, AudioIndexMetadata};
-use decontam_core::{DecontamError, Result};
+use decontam_core::{write_atomic_container, DecontamError, Result};
 
-static AUDIO_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::format::{AudioFormat, AudioIndexHeader, AudioIndexMetadata};
 
 /// One sorted exact SHA-256 entry paired with its interned label ID.
 #[derive(Debug, Clone, Copy)]
@@ -33,25 +30,8 @@ pub(crate) struct AudioWritePayload<'a> {
     pub labels: Vec<String>,
 }
 
-/// Atomically serialize an `.adecn` audio index via temp-file + `sync_all` + `rename`.
-///
-/// Layout:
-/// 1. 64-byte [`AudioIndexHeader`]
-/// 2. Sorted 32-byte SHA-256 digests (`exact_count * 32`) + `u32` label IDs (`exact_count * 4`)
-/// 3. Acoustic clip descriptors (`clip_count * 16`: `fp_offset: u64`, `fp_len: u32`, `label_id: u32`)
-///    + flat `u32` sub-fingerprint frames (`total_fp_frames * 4`)
-/// 4. Row-major L2-normalized `f32` vectors (`vector_count * dim * 4`) + `u32` label IDs (`vector_count * 4`)
-/// 5. 4-byte `meta_len` + UTF-8 JSON [`AudioIndexMetadata`]
+/// Atomically serialize an `.adecn` audio index via [`write_atomic_container`].
 pub(crate) fn write_adecn_file(path: &Path, payload: AudioWritePayload<'_>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|source| DecontamError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-
     let mut total_fp_frames = 0u64;
     for clip in payload.clips {
         let len_u32 = u32::try_from(clip.fingerprints.len()).map_err(|_| {
@@ -66,11 +46,6 @@ pub(crate) fn write_adecn_file(path: &Path, payload: AudioWritePayload<'_>) -> R
         labels: payload.labels,
         eval_audio_count: payload.eval_audio_count,
     };
-    let meta_json = serde_json::to_vec(&metadata)?;
-    let meta_len = u32::try_from(meta_json.len()).map_err(|_| {
-        DecontamError::InvalidConfig("audio metadata trailer exceeds u32::MAX bytes".to_owned())
-    })?;
-
     let header = AudioIndexHeader {
         embedding_dim: payload.embedding_dim,
         exact_count: payload.exact_sorted.len() as u64,
@@ -79,65 +54,32 @@ pub(crate) fn write_adecn_file(path: &Path, payload: AudioWritePayload<'_>) -> R
         vector_count: payload.vector_label_ids.len() as u64,
     };
 
-    let seq = AUDIO_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("adecn.tmp.{}.{seq}", std::process::id()));
-    {
-        let file = File::create(&tmp_path).map_err(|source| DecontamError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        let mut w = BufWriter::new(file);
-        let write_err = |source| DecontamError::Io {
-            path: tmp_path.clone(),
-            source,
-        };
-
-        w.write_all(&header.encode()).map_err(write_err)?;
-
-        // 1. Exact SHA-256 digests + label IDs
+    write_atomic_container::<AudioFormat>(path, &header, &metadata, |w| {
         for entry in payload.exact_sorted {
-            w.write_all(&entry.digest).map_err(write_err)?;
+            w.write_all(&entry.digest)?;
         }
         for entry in payload.exact_sorted {
-            w.write_all(&entry.label_id.to_le_bytes())
-                .map_err(write_err)?;
+            w.write_all(&entry.label_id.to_le_bytes())?;
         }
-
-        // 2. Acoustic clip descriptors + flat u32 frames
         let mut cur_offset = 0u64;
         for clip in payload.clips {
             let len = clip.fingerprints.len() as u32;
-            w.write_all(&cur_offset.to_le_bytes()).map_err(write_err)?;
-            w.write_all(&len.to_le_bytes()).map_err(write_err)?;
-            w.write_all(&clip.label_id.to_le_bytes())
-                .map_err(write_err)?;
+            w.write_all(&cur_offset.to_le_bytes())?;
+            w.write_all(&len.to_le_bytes())?;
+            w.write_all(&clip.label_id.to_le_bytes())?;
             cur_offset += len as u64;
         }
         for clip in payload.clips {
             for &fp in clip.fingerprints {
-                w.write_all(&fp.to_le_bytes()).map_err(write_err)?;
+                w.write_all(&fp.to_le_bytes())?;
             }
         }
-
-        // 3. L2-normalized f32 vectors + label IDs
         for &val in payload.vector_data {
-            w.write_all(&val.to_le_bytes()).map_err(write_err)?;
+            w.write_all(&val.to_le_bytes())?;
         }
         for &label_id in payload.vector_label_ids {
-            w.write_all(&label_id.to_le_bytes()).map_err(write_err)?;
+            w.write_all(&label_id.to_le_bytes())?;
         }
-
-        // 4. Metadata trailer
-        w.write_all(&meta_len.to_le_bytes()).map_err(write_err)?;
-        w.write_all(&meta_json).map_err(write_err)?;
-        w.flush().map_err(write_err)?;
-        w.get_ref().sync_all().map_err(write_err)?;
-    }
-
-    std::fs::rename(&tmp_path, path).map_err(|source| DecontamError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    Ok(())
+        Ok(())
+    })
 }

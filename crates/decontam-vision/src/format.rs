@@ -3,14 +3,37 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use decontam_core::{
-    binary_search_sha256, dot_product_le_f32, read_le_u32, read_le_u64, DecontamError, Result,
+    binary_search_sha256, dot_product_le_f32, read_le_u32, read_le_u64, DecontamError, IndexFormat,
+    Result, CONTAINER_HEADER_SIZE,
 };
 
 /// 8-byte magic header identifying a `decontam-rs` v1 mmap vision index file.
 pub const VISION_MAGIC_V1: &[u8; 8] = b"VDECN001";
 
 /// Fixed 64-byte header size (8-byte aligned).
-pub const VISION_HEADER_SIZE: usize = 64;
+pub const VISION_HEADER_SIZE: usize = CONTAINER_HEADER_SIZE;
+
+/// Format marker implementing [`IndexFormat`] for `.vdecn` vision containers.
+#[derive(Debug)]
+pub struct VisionFormat;
+
+impl IndexFormat for VisionFormat {
+    type Header = VisionIndexHeader;
+    type Metadata = VisionIndexMetadata;
+    const TMP_EXTENSION: &'static str = "vdecn";
+
+    fn encode_header(header: &Self::Header) -> [u8; CONTAINER_HEADER_SIZE] {
+        header.encode()
+    }
+
+    fn decode_header(bytes: &[u8], path: &Path) -> Result<Self::Header> {
+        VisionIndexHeader::decode(bytes, path)
+    }
+
+    fn payload_byte_len(header: &Self::Header) -> Option<u64> {
+        header.payload_byte_len()
+    }
+}
 
 /// Parsed 64-byte binary header for `.vdecn` vision index files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
