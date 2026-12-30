@@ -1,0 +1,19 @@
+[package]
+name = "decontam-arrow"
+description = "Zero-copy Apache Arrow RecordBatch decontamination adapters for decontam-text and decontam-vision (no Parquet dependency)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+decontam-core.workspace = true
+decontam-text.workspace = true
+decontam-vision.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

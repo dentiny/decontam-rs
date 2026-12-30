@@ -15,7 +15,7 @@ pub use config::{
     BuildSummary, BuilderConfig, EvalItem, NgramConfig, ShortItemConfig, WrappedParagraphConfig,
 };
 pub use index::{
-    annotate_monotonic, Document, MatchReason, RowAnnotation, ScreenOptions, ScreenResult,
-    TextDecontamIndex,
+    annotate_monotonic, Document, DocumentRef, MatchReason, RowAnnotation, ScreenOptions,
+    ScreenResult, TextDecontamIndex,
 };
 pub use reader::DecnReader;
