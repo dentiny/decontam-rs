@@ -216,6 +216,11 @@ impl MmapVisionIndex {
         &self.reader
     }
 
+    #[inline]
+    pub fn config(&self) -> &VisionConfig {
+        &self.config
+    }
+
     /// Screen one [`ImageSample`] through all enabled layers directly against the `mmap` file.
     pub fn screen(&self, sample: &ImageSample) -> Result<VisionScreenResult> {
         let mut reasons = Vec::new();

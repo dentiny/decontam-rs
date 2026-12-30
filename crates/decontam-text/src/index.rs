@@ -21,6 +21,16 @@ pub struct Document {
     pub dataset: Option<String>,
 }
 
+/// Zero-copy borrowed document view used by columnar integrations (such as `decontam-arrow`)
+/// to screen Arrow string columns directly without allocating a `String` per row.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DocumentRef<'a> {
+    pub text: &'a str,
+    pub url: Option<&'a str>,
+    pub repo: Option<&'a str>,
+    pub dataset: Option<&'a str>,
+}
+
 /// Reason why a [`Document`] was flagged as contaminated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
@@ -151,19 +161,32 @@ impl<N: TextNormalizer> TextDecontamIndex<N> {
 
     /// Screen a single [`Document`] across all enabled defenses in a single tokenization pass.
     pub fn screen(&self, doc: &Document, opts: &ScreenOptions) -> ScreenResult {
+        self.screen_ref(
+            DocumentRef {
+                text: doc.text.as_str(),
+                url: doc.url.as_deref(),
+                repo: doc.repo.as_deref(),
+                dataset: doc.dataset.as_deref(),
+            },
+            opts,
+        )
+    }
+
+    /// Zero-copy variant of [`Self::screen`] accepting borrowed `&str` fields.
+    pub fn screen_ref(&self, doc: DocumentRef<'_>, opts: &ScreenOptions) -> ScreenResult {
         let mut reasons = Vec::new();
 
         // 1. Source metadata checks: holdout patterns, exact URL, eval repo
         if opts.check_holdout_patterns {
             self.check_holdout_patterns(doc, &mut reasons);
         }
-        if let Some(url) = &doc.url {
+        if let Some(url) = doc.url {
             let norm = normalize_url(url);
             if !norm.is_empty() && self.reader.contains_url(hash_str_u64(&norm)) {
                 reasons.push(MatchReason::ExactUrl);
             }
         }
-        if let Some(repo) = &doc.repo {
+        if let Some(repo) = doc.repo {
             let norm = normalize_repo(repo);
             if !norm.is_empty() && self.reader.metadata().repos.binary_search(&norm).is_ok() {
                 reasons.push(MatchReason::EvalRepo);
@@ -172,7 +195,7 @@ impl<N: TextNormalizer> TextDecontamIndex<N> {
 
         // 2. Text checks (single tokenization pass)
         if !doc.text.is_empty() {
-            let tokens = self.normalizer.tokenize(&doc.text);
+            let tokens = self.normalizer.tokenize(doc.text);
             let n = self.reader.header().ngram_order as usize;
 
             if self.reader.has_ngrams() && self.match_ngrams(&tokens, n) {
@@ -184,11 +207,11 @@ impl<N: TextNormalizer> TextDecontamIndex<N> {
             }
             if opts.check_wrapped_paragraphs
                 && self.reader.has_wrapped()
-                && self.match_wrapped(&doc.text)
+                && self.match_wrapped(doc.text)
             {
                 reasons.push(MatchReason::WrappedParagraph);
             }
-            if self.match_canary(&doc.text) {
+            if self.match_canary(doc.text) {
                 reasons.push(MatchReason::Canary);
             }
         }
@@ -205,16 +228,12 @@ impl<N: TextNormalizer> TextDecontamIndex<N> {
         docs.par_iter().map(|doc| self.screen(doc, opts)).collect()
     }
 
-    fn check_holdout_patterns(&self, doc: &Document, reasons: &mut Vec<MatchReason>) {
+    fn check_holdout_patterns(&self, doc: DocumentRef<'_>, reasons: &mut Vec<MatchReason>) {
         let patterns = &self.reader.metadata().holdout_patterns;
         if patterns.is_empty() {
             return;
         }
-        let haystacks = [
-            doc.dataset.as_deref(),
-            doc.url.as_deref(),
-            doc.repo.as_deref(),
-        ];
+        let haystacks = [doc.dataset, doc.url, doc.repo];
         for pat in patterns {
             let matched = haystacks
                 .iter()
