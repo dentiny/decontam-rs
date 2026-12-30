@@ -1,13 +1,9 @@
-use std::sync::Arc;
-
-use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray,
-    Float32Array, RecordBatch, StringArray, UInt64Array,
-};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{Array, RecordBatch, UInt64Array};
 use decontam_core::{DecontamError, Result};
 use decontam_vision::{MmapVisionIndex, VisionMatchReason};
 use rayon::prelude::*;
+
+use crate::columns::{append_decontam_columns, EmbeddingColumnView, Sha256ColumnView};
 
 /// Column-mapping configuration for screening a vision Arrow [`RecordBatch`].
 #[derive(Debug, Clone)]
@@ -36,90 +32,6 @@ impl Default for VisionBatchConfig {
             reasons_col: "decontam_reasons".to_owned(),
             index_sha256_col: Some("decontam_index_sha256".to_owned()),
         }
-    }
-}
-
-enum Sha256ColumnView<'a> {
-    Fixed32(&'a FixedSizeBinaryArray),
-    Binary(&'a BinaryArray),
-}
-
-impl<'a> Sha256ColumnView<'a> {
-    fn from_batch(batch: &'a RecordBatch, col_name: &str) -> Result<Self> {
-        let col = batch.column_by_name(col_name).ok_or_else(|| {
-            DecontamError::InvalidConfig(format!("missing Arrow column {col_name:?}"))
-        })?;
-        match col.data_type() {
-            DataType::FixedSizeBinary(32) => Ok(Self::Fixed32(
-                col.as_any()
-                    .downcast_ref::<FixedSizeBinaryArray>()
-                    .expect("FixedSizeBinary(32)"),
-            )),
-            DataType::Binary => Ok(Self::Binary(
-                col.as_any().downcast_ref::<BinaryArray>().expect("Binary"),
-            )),
-            other => Err(DecontamError::InvalidConfig(format!(
-                "sha256 column {col_name:?} must be FixedSizeBinary(32) or Binary; got {other:?}"
-            ))),
-        }
-    }
-
-    #[inline]
-    fn get(&self, row: usize) -> Option<[u8; 32]> {
-        let bytes = match self {
-            Self::Fixed32(arr) => (!arr.is_null(row)).then(|| arr.value(row))?,
-            Self::Binary(arr) => (!arr.is_null(row)).then(|| arr.value(row))?,
-        };
-        bytes.try_into().ok()
-    }
-}
-
-struct EmbeddingColumnView<'a> {
-    list: &'a FixedSizeListArray,
-    values: &'a [f32],
-    dim: usize,
-}
-
-impl<'a> EmbeddingColumnView<'a> {
-    fn from_batch(batch: &'a RecordBatch, col_name: &str) -> Result<Self> {
-        let col = batch.column_by_name(col_name).ok_or_else(|| {
-            DecontamError::InvalidConfig(format!("missing Arrow column {col_name:?}"))
-        })?;
-        let list = col
-            .as_any()
-            .downcast_ref::<FixedSizeListArray>()
-            .ok_or_else(|| {
-                DecontamError::InvalidConfig(format!(
-                    "embedding column {col_name:?} must be FixedSizeList(Float32); got {:?}",
-                    col.data_type()
-                ))
-            })?;
-        let float_arr = list
-            .values()
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .ok_or_else(|| {
-                DecontamError::InvalidConfig(format!(
-                    "embedding column {col_name:?} child values must be Float32; got {:?}",
-                    list.values().data_type()
-                ))
-            })?;
-        let dim = list.value_length() as usize;
-        Ok(Self {
-            list,
-            values: float_arr.values(),
-            dim,
-        })
-    }
-
-    /// Zero-copy `&[f32]` slice directly into the Arrow `Float32Array` buffer.
-    #[inline]
-    fn get(&self, row: usize) -> Option<&'a [f32]> {
-        if self.list.is_null(row) {
-            return None;
-        }
-        let start = row * self.dim;
-        Some(&self.values[start..start + self.dim])
     }
 }
 
@@ -216,48 +128,27 @@ pub fn screen_vision_batch(
         .collect();
     let row_results = row_results?;
 
-    let contaminated_arr = BooleanArray::from_iter(row_results.iter().map(|(c, _)| Some(*c)));
-    let reasons_arr = StringArray::from_iter_values(row_results.iter().map(|(_, r)| r.as_str()));
-
-    let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
-    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-
-    fields.push(Arc::new(Field::new(
+    append_decontam_columns(
+        batch,
+        &row_results,
         &cfg.contaminated_col,
-        DataType::Boolean,
-        false,
-    )));
-    columns.push(Arc::new(contaminated_arr));
-
-    fields.push(Arc::new(Field::new(
         &cfg.reasons_col,
-        DataType::Utf8,
-        false,
-    )));
-    columns.push(Arc::new(reasons_arr));
-
-    if let Some(sha_col_name) = &cfg.index_sha256_col {
-        let sha = index.index_sha256();
-        let sha_arr = StringArray::from_iter_values(std::iter::repeat_n(sha, num_rows));
-        fields.push(Arc::new(Field::new(sha_col_name, DataType::Utf8, false)));
-        columns.push(Arc::new(sha_arr));
-    }
-
-    let out_schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        batch.schema().metadata().clone(),
-    ));
-    RecordBatch::try_new(out_schema, columns)
-        .map_err(|err| DecontamError::InvalidConfig(format!("failed to build output batch: {err}")))
+        cfg.index_sha256_col.as_deref(),
+        index.index_sha256(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow_array::types::Float32Type;
+    use arrow_array::{BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use decontam_vision::{EvalImage, VisionConfig, VisionDecontamIndex};
     use tempfile::tempdir;
 
     use super::*;
-    use decontam_vision::{EvalImage, VisionConfig, VisionDecontamIndex};
 
     #[test]
     fn screens_vision_record_batch_zero_copy_across_all_three_layers() {
@@ -319,7 +210,6 @@ mod tests {
         };
         let out = screen_vision_batch(&mmap_idx, &batch, &cfg).unwrap();
 
-        // Zero-copy preservation of all 3 original columns
         assert!(Arc::ptr_eq(out.column(0), batch.column(0)));
         assert!(Arc::ptr_eq(out.column(1), batch.column(1)));
         assert!(Arc::ptr_eq(out.column(2), batch.column(2)));

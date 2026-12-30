@@ -353,6 +353,16 @@ impl MmapAudioIndex {
         &self.reader
     }
 
+    #[inline]
+    pub fn config(&self) -> &AudioConfig {
+        &self.config
+    }
+
+    #[inline]
+    pub fn transcript_index(&self) -> Option<&TextDecontamIndex> {
+        self.transcript_index.as_deref()
+    }
+
     pub fn screen(&self, sample: &AudioSample) -> Result<AudioScreenResult> {
         let mut reasons = Vec::new();
 

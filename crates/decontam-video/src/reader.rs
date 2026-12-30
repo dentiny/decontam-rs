@@ -168,6 +168,11 @@ impl MmapVideoIndex {
     }
 
     #[inline]
+    pub fn config(&self) -> &VideoConfig {
+        &self.config
+    }
+
+    #[inline]
     pub fn keyframes_index(&self) -> Option<&MmapVisionIndex> {
         self.keyframes.as_ref()
     }

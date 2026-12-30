@@ -70,8 +70,9 @@ pub struct VideoScreenResult {
     pub reasons: Vec<VideoMatchReason>,
 }
 
+/// Dense temporal window satisfying keyframe consensus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TemporalConsensus {
+pub struct TemporalConsensus {
     pub matched_frames: usize,
     pub window_start_ms: u64,
     pub window_end_ms: u64,
@@ -307,7 +308,7 @@ impl VideoDecontamIndex {
 
 /// Two-pointer sliding window over sorted frame timestamps returning the densest window
 /// meeting `min_frames` within `window_ms` (or spanning the entire video if `window_ms` is `None`).
-pub(crate) fn find_temporal_consensus(
+pub fn find_temporal_consensus(
     timestamps: &mut [u64],
     min_frames: usize,
     window_ms: Option<u64>,
