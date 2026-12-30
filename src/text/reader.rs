@@ -6,7 +6,9 @@ use memmap2::{Mmap, MmapOptions};
 use sha2::{Digest, Sha256};
 
 use crate::error::{DecontamError, Result};
-use crate::text::format::{binary_search_le_u64, IndexHeader, IndexMetadata, HEADER_SIZE};
+use crate::text::format::{
+    binary_search_le_u64, IndexHeader, IndexMetadata, PrefixBuckets, HEADER_SIZE,
+};
 
 /// Validated byte ranges of all five sorted `u64` sections inside a `.decn` file.
 #[derive(Debug, Clone)]
@@ -27,6 +29,10 @@ pub struct DecnReader {
     mmap: Mmap,
     header: IndexHeader,
     ranges: SectionRanges,
+    ngram_buckets: Option<PrefixBuckets>,
+    wrapped_buckets: Option<PrefixBuckets>,
+    short_p3_buckets: Option<PrefixBuckets>,
+    short_full_buckets: Option<PrefixBuckets>,
     metadata: IndexMetadata,
     sha256_hex: String,
 }
@@ -128,6 +134,10 @@ impl DecnReader {
             })?;
 
         let ranges = compute_section_ranges(&header);
+        let ngram_buckets = PrefixBuckets::build(&bytes[ranges.ngram.clone()]);
+        let wrapped_buckets = PrefixBuckets::build(&bytes[ranges.wrapped.clone()]);
+        let short_p3_buckets = PrefixBuckets::build(&bytes[ranges.short_prefix3.clone()]);
+        let short_full_buckets = PrefixBuckets::build(&bytes[ranges.short_full.clone()]);
 
         let digest = Sha256::digest(bytes);
         let sha256_hex = hex_encode(&digest);
@@ -136,6 +146,10 @@ impl DecnReader {
             mmap,
             header,
             ranges,
+            ngram_buckets,
+            wrapped_buckets,
+            short_p3_buckets,
+            short_full_buckets,
             metadata,
             sha256_hex,
         })
@@ -159,22 +173,38 @@ impl DecnReader {
 
     #[inline]
     pub fn contains_ngram(&self, hash: u64) -> bool {
-        binary_search_le_u64(&self.mmap[self.ranges.ngram.clone()], hash)
+        let sec = &self.mmap[self.ranges.ngram.clone()];
+        match &self.ngram_buckets {
+            Some(b) => b.contains(sec, hash),
+            None => binary_search_le_u64(sec, hash),
+        }
     }
 
     #[inline]
     pub fn contains_wrapped(&self, hash: u64) -> bool {
-        binary_search_le_u64(&self.mmap[self.ranges.wrapped.clone()], hash)
+        let sec = &self.mmap[self.ranges.wrapped.clone()];
+        match &self.wrapped_buckets {
+            Some(b) => b.contains(sec, hash),
+            None => binary_search_le_u64(sec, hash),
+        }
     }
 
     #[inline]
     pub fn contains_short_prefix3(&self, hash: u64) -> bool {
-        binary_search_le_u64(&self.mmap[self.ranges.short_prefix3.clone()], hash)
+        let sec = &self.mmap[self.ranges.short_prefix3.clone()];
+        match &self.short_p3_buckets {
+            Some(b) => b.contains(sec, hash),
+            None => binary_search_le_u64(sec, hash),
+        }
     }
 
     #[inline]
     pub fn contains_short_full(&self, hash: u64) -> bool {
-        binary_search_le_u64(&self.mmap[self.ranges.short_full.clone()], hash)
+        let sec = &self.mmap[self.ranges.short_full.clone()];
+        match &self.short_full_buckets {
+            Some(b) => b.contains(sec, hash),
+            None => binary_search_le_u64(sec, hash),
+        }
     }
 
     #[inline]

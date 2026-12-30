@@ -129,6 +129,68 @@ pub fn binary_search_le_u64(section: &[u8], target: u64) -> bool {
     false
 }
 
+const PREFIX_BUCKET_COUNT: usize = 1 << 16; // 65,536 buckets keyed by top 16 bits of u64
+const MIN_PREFIX_BUCKET_ENTRIES: usize = 1024;
+
+/// 65,536-bucket (256 KiB) in-memory prefix directory built on top of a sorted little-endian
+/// `u64` section without modifying the `.decn` file format.
+///
+/// Keyed by the top 16 bits (`hash >> 48`), each lookup jumps straight to the tiny sub-slice
+/// `[offsets[b] .. offsets[b + 1]]` before binary searching, slashing cache misses on large
+/// `mmap` tables while remaining 100% exact.
+#[derive(Debug, Clone)]
+pub struct PrefixBuckets {
+    offsets: Vec<u32>,
+}
+
+impl PrefixBuckets {
+    /// Build a 16-bit prefix directory for a sorted little-endian `u64` section.
+    ///
+    /// Returns `None` for small sections (`< 1024` entries) where plain binary search
+    /// already fits in L1 cache, or if `count > u32::MAX`.
+    pub fn build(section: &[u8]) -> Option<Self> {
+        let count = section.len() / 8;
+        if count < MIN_PREFIX_BUCKET_ENTRIES || count > u32::MAX as usize {
+            return None;
+        }
+        Self::build_unconditional(section)
+    }
+
+    /// Build a 16-bit prefix directory regardless of minimum entry threshold (useful for tests/benchmarks).
+    pub fn build_unconditional(section: &[u8]) -> Option<Self> {
+        let count = section.len() / 8;
+        if count > u32::MAX as usize {
+            return None;
+        }
+        let mut offsets = vec![0u32; PREFIX_BUCKET_COUNT + 1];
+        for chunk in section.chunks_exact(8) {
+            let val = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let b = (val >> 48) as usize;
+            offsets[b + 1] += 1;
+        }
+        let mut acc = 0u32;
+        for slot in &mut offsets {
+            acc += *slot;
+            *slot = acc;
+        }
+        Some(Self { offsets })
+    }
+
+    /// Exact membership check using the 16-bit prefix range followed by `binary_search_le_u64`.
+    #[inline]
+    pub fn contains(&self, section: &[u8], target: u64) -> bool {
+        let b = (target >> 48) as usize;
+        let lo = self.offsets[b] as usize;
+        let hi = self.offsets[b + 1] as usize;
+        if lo == hi {
+            return false;
+        }
+        binary_search_le_u64(&section[lo * 8..hi * 8], target)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +277,44 @@ mod tests {
         assert!(!binary_search_le_u64(&bytes, 1));
         assert!(!binary_search_le_u64(&bytes, 18));
         assert!(!binary_search_le_u64(&bytes, u64::MAX - 1));
+    }
+
+    #[test]
+    fn prefix_buckets_match_plain_binary_search_on_all_edge_cases() {
+        let mut values: Vec<u64> = vec![
+            0,
+            1,
+            (1u64 << 48) - 1,
+            1u64 << 48,
+            (1u64 << 48) + 7,
+            (42u64 << 48) | 0x1234,
+            (42u64 << 48) | 0x5678,
+            (42u64 << 48) | 0xffff_ffff_ffff,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for i in 0..2048u64 {
+            values.push(crate::norm::hash_str_u64(&format!("gram-{i}")));
+        }
+        values.sort_unstable();
+        values.dedup();
+
+        let mut bytes = Vec::with_capacity(values.len() * 8);
+        for &v in &values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let buckets = PrefixBuckets::build(&bytes).expect("count >= 1024");
+        for &v in &values {
+            assert!(buckets.contains(&bytes, v));
+            assert_eq!(
+                buckets.contains(&bytes, v.wrapping_add(1)),
+                binary_search_le_u64(&bytes, v.wrapping_add(1))
+            );
+        }
+        // Empty bucket miss
+        assert!(!buckets.contains(&bytes, (123u64 << 48) | 99));
+        // Small section returns None from build()
+        assert!(PrefixBuckets::build(&bytes[..80]).is_none());
     }
 }
