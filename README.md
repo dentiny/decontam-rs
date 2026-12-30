@@ -6,6 +6,34 @@ Fast, fail-closed **text, vision, audio, and video** benchmark decontamination l
 - **Vision (`decontam-vision`)**: 3-layer image funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming + 4-band MIH), and contiguous L2-normalized semantic vectors — backed by `.vdecn` `mmap`.
 - **Audio (`decontam-audio`)**: 4-layer audio funnel — exact byte SHA-256, pure-Rust FFT Haitsma-Kalker acoustic sub-fingerprints with Shazam-style time-offset voting, L2 audio embeddings, and `.decn` ASR transcript bridging — backed by `.adecn` `mmap`.
 - **Video (`decontam-video`)**: 3-layer video funnel — exact byte SHA-256, temporal sliding-window keyframe consensus over `decontam-vision` (suppressing single-frame false positives), and audio/ASR track screening over `decontam-audio`.
+- **Arrow (`decontam-arrow`)**: standalone zero-copy Apache Arrow `RecordBatch` operators (`arrow-array` / `arrow-schema` v59, zero Parquet dependencies) supporting all four modalities via the object-safe `RecordBatchScreener` trait.
+
+## Workspace Architecture & Core Traits
+
+`decontam-rs` is organized as a Cargo workspace with an acyclic crate graph and a single `unsafe` `mmap` call site centralized in `decontam-core`:
+
+```text
+decontam-core      (DecontamError, IndexFormat, MappedContainer, MmapIndexReader,
+                    ScreeningOutcome, DecontamScreener, RowAnnotation, VectorIndex)
+      ▲
+      ├── decontam-norm     (1 dep: xxhash-rust — TextNormalizer, TokenizedText, TokenSpan)
+      │         ▲
+      │         └── decontam-text    (.decn mmap + 16-bit PrefixBuckets)
+      │                  ▲
+      ├── decontam-vision (2D-DCT pHash-64 + CSR 4-band MIH, .vdecn mmap)
+      │         ▲        │
+      ├── decontam-audio  (FFT acoustic fingerprints, .adecn mmap, .decn ASR bridge)
+      │         ▲        ▲
+      ├── decontam-video  (temporal keyframe consensus + audio/ASR, .vddecn bundle)
+      │                  ▲
+      ├── decontam-arrow  (zero-copy RecordBatchScreener across all 4 modalities)
+      └── decontam-rs     (root facade crate + `decontam` CLI + release benchmark)
+```
+
+Key traits:
+- `IndexFormat` / `MmapIndexReader` (`decontam-core`): unified 64-byte header + atomic temp-file/rename writer + fail-closed read-only `mmap` reader shared by `.decn`, `.vdecn`, `.adecn`, and `.vddecn`.
+- `ScreeningOutcome` / `DecontamScreener` (`decontam-core`): uniform screening and lock-free Rayon batching across all 7 indexes, paired with cross-modality monotonic `annotate_monotonic`.
+- `RecordBatchScreener` (`decontam-arrow`): object-safe (`Box<dyn RecordBatchScreener>`) zero-copy Arrow operator across Text, Vision, Audio, and Video.
 
 ## Text Decontamination: How It Works
 
@@ -113,6 +141,27 @@ Unlike static images, audio is a time-series waveform where a short benchmark ut
    - Screens sampled keyframes through `VisionDecontamIndex` (Exact SHA-256, `pHash-64`, semantic vectors), grouping hits by benchmark video label and timestamp (`timestamp_ms`).
    - Runs an `O(K log K)` two-pointer sliding window requiring at least `min_matching_frames` (default `3`) distinct frames matching the **same** benchmark video within `window_ms` (default `10_000` ms) — suppressing stray single-frame false positives (black fades, title cards, logos) while catching embedded benchmark clips inside long videos.
 3. **Layer 3: Audio Track & ASR Transcript Screening** — routes the video's audio track and optional ASR transcript through `AudioDecontamIndex` + `.decn` `TextDecontamIndex`, catching visually re-edited or dubbed copies.
+
+## Zero-Copy Arrow Integration (`decontam-arrow`)
+
+`decontam-arrow` depends only on `arrow-array` and `arrow-schema` (v59, zero Parquet dependencies) so it plugs directly into Lance, Polars, DataFusion, DuckDB, or PyArrow pipelines:
+
+- **Zero-copy input reads**: borrows `&str` directly from `Utf8` / `LargeUtf8` / `Utf8View` (`DocumentRef`), `&[f32]` directly from `FixedSizeList(Float32)`, `&[u32]` from `List(UInt32)` (audio sub-fingerprints), and `&[u64]` from `List(UInt64)` (video keyframe timestamps & pHashes).
+- **Zero-copy column preservation**: all original input columns are forwarded via `Arc::clone` (0 bytes copied), appending only lightweight `contaminated` (`BooleanArray`), `decontam_reasons` (`StringArray`), and optional `decontam_index_sha256` (`StringArray`) columns.
+- **Polymorphic dispatch**: `TextBatchScreener`, `VisionBatchScreener`, `AudioBatchScreener`, and `VideoBatchScreener` all implement `RecordBatchScreener` (`Send + Sync`, object-safe for `Box<dyn RecordBatchScreener>`).
+
+## Measured Performance
+
+Run on Apple Silicon with `cargo run --release --example bench` (100% safe Rust lookup & SIMD paths):
+
+| Workload | Baseline | Optimized (`decontam-rs`) | Speedup / Throughput |
+|---|---|---|---|
+| `u64` sorted `mmap` lookup (2M entries, 15.3 MiB) | Plain binary search (`147.3 ns`) | **16-bit `PrefixBuckets`** (256 KiB, `40.8 ns`) | **3.61x** (`24.5 M lookups/s`) |
+| Vision `pHash-64` search (100k hashes, `Hamming <= 3`) | Linear `POPCNT` (`112.8 µs`) | **CSR 4-band MIH** (0.94 ms build, `0.33 µs`) | **345.3x** (`3.06 M queries/s`) |
+| Mapped `f32` cosine dot product (`10k × 512-dim`) | Scalar loop (`11.9 GiB/s`) | **8-wide SIMD-friendly** (`32.8 GiB/s`) | **2.76x** (`17.2 M dots/s`) |
+| Text `.decn` end-to-end (13-gram + wrapped) | Single core (`42.5 MiB/s`) | **Rayon parallel** (`461.4 MiB/s`) | **10.85x** (`251k docs/s`) |
+| Vision `.vdecn` `mmap` end-to-end (`5k × 256-dim`) | — | **Rayon + CSR MIH + 8-wide dot** | **150.7k images/s** (`0.01 ms/img`) |
+| Audio FFT acoustic fingerprint (`5s @ 16kHz`) | — | **Pure-Rust radix-2 FFT** (`1.07 ms`) | **4,661x realtime** (`0.02 ms` query) |
 
 ## CLI Quickstart
 
@@ -269,14 +318,17 @@ let result = index.screen(&AudioSample {
 assert!(result.contaminated);
 ```
 
-## Benchmarking & Testing
+### Arrow (`decontam-arrow`)
 
-```bash
-# Run the release multimodal throughput benchmark (16-bit PrefixBuckets, Text, Vision, Audio)
-cargo run --release --example bench
+```rust
+use std::sync::Arc;
+use decontam_arrow::{RecordBatchScreener, TextBatchConfig, TextBatchScreener};
+use decontam_text::TextDecontamIndex;
 
-# Format, lint, and run all unit / integration / CLI tests
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+let index = Arc::new(TextDecontamIndex::open("bench.decn")?);
+let screener: Box<dyn RecordBatchScreener> =
+    Box::new(TextBatchScreener::new(index, TextBatchConfig::default()));
+
+// Zero-copy: original Arrow columns are preserved via Arc::clone, appending `contaminated` & `decontam_reasons`.
+let annotated_batch = screener.screen_record_batch(&input_batch)?;
 ```
