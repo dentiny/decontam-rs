@@ -243,7 +243,7 @@ mod tests {
 
     use arrow_array::types::{Float32Type, UInt64Type};
     use arrow_array::{
-        BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, ListArray, StringArray,
+        Array, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, ListArray, StringArray,
     };
     use arrow_schema::{DataType, Field, Schema};
     use decontam_audio::EvalAudio;

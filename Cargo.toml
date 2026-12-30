@@ -30,16 +30,18 @@ tempfile = "3"
 thiserror = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
-decontam-core = { path = "crates/decontam-core" }
-decontam-norm = { path = "crates/decontam-norm" }
-decontam-text = { path = "crates/decontam-text" }
-decontam-vision = { path = "crates/decontam-vision" }
-decontam-audio = { path = "crates/decontam-audio" }
-decontam-video = { path = "crates/decontam-video" }
+decontam-core = { version = "0.1.0", path = "crates/decontam-core" }
+decontam-norm = { version = "0.1.0", path = "crates/decontam-norm" }
+decontam-text = { version = "0.1.0", path = "crates/decontam-text" }
+decontam-vision = { version = "0.1.0", path = "crates/decontam-vision" }
+decontam-audio = { version = "0.1.0", path = "crates/decontam-audio" }
+decontam-video = { version = "0.1.0", path = "crates/decontam-video" }
+decontam-arrow = { version = "0.1.0", path = "crates/decontam-arrow" }
 
 [package]
 name = "decontam-rs"
-description = "Fast, mmap-backed multimodal (text, vision, audio) benchmark decontamination library and CLI in Rust."
+description = "Fast, mmap-backed multimodal (text, vision, audio, video) benchmark decontamination library and CLI in Rust."
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
