@@ -4,17 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DecontamError, Result};
 
-/// 8-byte magic header identifying a `decontam-rs` v1 mmap index file.
+/// 8-byte magic header identifying a `decontam-rs` v1 mmap text index file.
 pub const MAGIC_V1: &[u8; 8] = b"DECNRS01";
 
-/// Fixed 64-byte header size (multiple of 8 bytes for clean u64 section alignment).
+/// Fixed 64-byte header size (multiple of 8 bytes for clean `u64` section alignment).
 pub const HEADER_SIZE: usize = 64;
 
 /// Allowed range of n-gram orders.
 pub const MIN_NGRAM_ORDER: usize = 3;
 pub const MAX_NGRAM_ORDER: usize = 64;
 
-/// Parsed fixed-size binary header for `.decn` files.
+/// Parsed fixed-size binary header for `.decn` text index files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexHeader {
     pub ngram_order: u32,
@@ -30,6 +30,7 @@ pub struct IndexHeader {
 /// JSON metadata trailer appended after the sorted `u64` hash sections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IndexMetadata {
+    pub normalizer_version: String,
     pub repos: Vec<String>,
     pub canaries: Vec<String>,
     pub holdout_patterns: Vec<String>,
