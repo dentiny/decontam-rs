@@ -247,6 +247,12 @@ impl AcousticFingerprintIndex {
         self.clips.is_empty()
     }
 
+    pub(crate) fn clips(&self) -> impl Iterator<Item = (&[u32], &str)> {
+        self.clips
+            .iter()
+            .map(|c| (c.fingerprints.as_slice(), c.label.as_str()))
+    }
+
     /// Insert a benchmark clip's precomputed acoustic sub-fingerprints.
     pub fn insert(&mut self, fingerprints: Vec<u32>, label: impl Into<String>) {
         if fingerprints.is_empty() {

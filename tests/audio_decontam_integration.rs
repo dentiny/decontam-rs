@@ -1,14 +1,16 @@
 use std::sync::Arc;
+use std::thread;
 
 use tempfile::tempdir;
 
 use decontam_rs::audio::{
-    AcousticConfig, AudioConfig, AudioDecontamIndex, AudioMatchReason, AudioSample,
-    AudioVectorConfig, EvalAudio, PcmAudio,
+    AcousticConfig, AdecnReader, AudioConfig, AudioDecontamIndex, AudioMatchReason, AudioSample,
+    AudioVectorConfig, EvalAudio, MmapAudioIndex, PcmAudio,
 };
 use decontam_rs::text::{
     BuilderConfig, EvalItem, MatchReason, NgramConfig, TextDecontamIndex, TextIndexBuilder,
 };
+use decontam_rs::DecontamError;
 
 fn synth_clip(sample_rate: u32, duration_sec: f32, seed: f32) -> Vec<f32> {
     let n = (sample_rate as f32 * duration_sec) as usize;
@@ -185,4 +187,137 @@ fn four_layer_audio_funnel_catches_exact_acoustic_vector_and_asr_transcript() {
     let seq: Vec<_> = batch.iter().map(|s| audio_idx.screen(s).unwrap()).collect();
     let par = audio_idx.screen_batch(&batch).unwrap();
     assert_eq!(seq, par);
+}
+
+#[test]
+fn adecn_save_and_mmap_reader_match_in_memory_and_enforce_fail_closed() {
+    let dir = tempdir().unwrap();
+    let text_path = dir.path().join("asr.decn");
+    let audio_path = dir.path().join("eval.adecn");
+
+    let mut tb = TextIndexBuilder::new(BuilderConfig {
+        ngram: NgramConfig { order: 6 },
+        wrapped_paragraph: None,
+        short_item: None,
+    })
+    .unwrap();
+    tb.add_eval_item(&EvalItem {
+        text: "The quick brown fox jumps over the lazy dog in the forest".to_owned(),
+        ..Default::default()
+    });
+    tb.write_to_path(&text_path).unwrap();
+    let text_idx = Arc::new(TextDecontamIndex::open(&text_path).unwrap());
+
+    let cfg = AudioConfig::default();
+    let mut mem =
+        AudioDecontamIndex::new(cfg.clone(), Some(4), Some(Arc::clone(&text_idx))).unwrap();
+    let eval_pcm = synth_clip(16_000, 1.0, 0.0);
+    mem.add_eval_audio(&EvalAudio {
+        label: "fleurs_en_01".to_owned(),
+        raw_bytes: Some(b"exact-wav-bytes-01".to_vec()),
+        pcm: Some(PcmAudio {
+            samples: eval_pcm.clone(),
+            sample_rate: 16_000,
+        }),
+        embedding: Some(vec![0.8, 0.6, 0.0, 0.0]),
+        ..Default::default()
+    })
+    .unwrap();
+    mem.add_eval_audio(&EvalAudio {
+        label: "fleurs_en_01".to_owned(), // repeated label tests interning
+        raw_bytes: Some(b"exact-wav-bytes-02".to_vec()),
+        embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+        ..Default::default()
+    })
+    .unwrap();
+    mem.save_to_path(&audio_path).unwrap();
+
+    let mmap_idx =
+        MmapAudioIndex::open(&audio_path, cfg.clone(), Some(Arc::clone(&text_idx))).unwrap();
+    assert_eq!(mmap_idx.index_sha256().len(), 64);
+    assert_eq!(mmap_idx.reader().metadata().labels, vec!["fleurs_en_01"]);
+    assert_eq!(mmap_idx.reader().metadata().eval_audio_count, 2);
+
+    let mut embedded = synth_clip(16_000, 0.3, 2.2);
+    embedded.extend(eval_pcm.iter().map(|&s| s * 0.5));
+
+    let probes = vec![
+        // Clean
+        AudioSample {
+            raw_bytes: Some(b"clean-audio".to_vec()),
+            pcm: Some(PcmAudio {
+                samples: synth_clip(16_000, 0.8, 1.9),
+                sample_rate: 16_000,
+            }),
+            embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+            transcript: Some("unrelated spoken sentence here".to_owned()),
+            ..Default::default()
+        },
+        // Layer 1 exact
+        AudioSample {
+            raw_bytes: Some(b"exact-wav-bytes-01".to_vec()),
+            ..Default::default()
+        },
+        // Layer 2 acoustic sub-clip
+        AudioSample {
+            pcm: Some(PcmAudio {
+                samples: embedded,
+                sample_rate: 16_000,
+            }),
+            ..Default::default()
+        },
+        // Layer 3 semantic vector
+        AudioSample {
+            embedding: Some(vec![0.79, 0.61, 0.05, 0.0]),
+            ..Default::default()
+        },
+        // Layer 4 ASR transcript bridge
+        AudioSample {
+            transcript: Some(
+                "Listen: the quick brown fox jumps over the lazy dog today!".to_owned(),
+            ),
+            ..Default::default()
+        },
+    ];
+
+    let mem_res = mem.screen_batch(&probes).unwrap();
+    let mmap_res = mmap_idx.screen_batch(&probes).unwrap();
+    assert_eq!(mem_res, mmap_res);
+
+    // Multi-thread concurrent shared mmap reads
+    let shared = Arc::new(mmap_idx);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&shared);
+        let p = audio_path.clone();
+        let c = cfg.clone();
+        let t = Arc::clone(&text_idx);
+        let probe = probes[2].clone();
+        handles.push(thread::spawn(move || {
+            let own = MmapAudioIndex::open(&p, c, Some(t)).unwrap();
+            assert!(s.screen(&probe).unwrap().contaminated);
+            assert!(own.screen(&probe).unwrap().contaminated);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Fail-closed on truncated and trailing-garbage .adecn files
+    let raw = std::fs::read(&audio_path).unwrap();
+    let trunc = dir.path().join("trunc.adecn");
+    std::fs::write(&trunc, &raw[..raw.len() - 4]).unwrap();
+    assert!(matches!(
+        AdecnReader::open(&trunc),
+        Err(DecontamError::InvalidIndex { .. })
+    ));
+
+    let extra = dir.path().join("extra.adecn");
+    let mut bad = raw;
+    bad.extend_from_slice(b"junk");
+    std::fs::write(&extra, &bad).unwrap();
+    assert!(matches!(
+        AdecnReader::open(&extra),
+        Err(DecontamError::InvalidIndex { .. })
+    ));
 }
