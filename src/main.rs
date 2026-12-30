@@ -1,4 +1,5 @@
 mod cli_audio;
+mod cli_video;
 mod cli_vision;
 
 use std::fs::File;
@@ -10,6 +11,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use cli_audio::{run_audio, AudioCommands};
+use cli_video::{run_video, VideoCommands};
 use cli_vision::{run_vision, VisionCommands};
 
 use decontam_rs::text::{
@@ -125,6 +127,12 @@ enum Commands {
     Audio {
         #[command(subcommand)]
         command: AudioCommands,
+    },
+
+    /// Video decontamination commands (`build`, `inspect`, `check`) over mmap bundle directories.
+    Video {
+        #[command(subcommand)]
+        command: VideoCommands,
     },
 }
 
@@ -375,5 +383,6 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::Vision { command } => run_vision(command),
         Commands::Audio { command } => run_audio(command),
+        Commands::Video { command } => run_video(command),
     }
 }

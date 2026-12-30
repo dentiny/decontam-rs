@@ -362,3 +362,108 @@ fn cli_audio_build_inspect_check_roundtrip_with_asr_bridge() {
     assert_eq!(rows[4]["reasons"][0]["kind"], "transcript_match");
     assert_eq!(rows[0]["index_sha256"], inspect_json["sha256"]);
 }
+
+#[test]
+fn cli_video_build_inspect_check_roundtrip() {
+    let dir = tempdir().unwrap();
+    let eval_path = dir.path().join("eval_videos.jsonl");
+    let bundle_dir = dir.path().join("video_bundle");
+    let samples_path = dir.path().join("video_samples.jsonl");
+    let out_path = dir.path().join("video_results.jsonl");
+
+    let eval_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let h1: u64 = 0x1111_2222_3333_4444;
+    let h2: u64 = 0x5555_6666_7777_8888;
+    let h3: u64 = 0x9999_aaaa_bbbb_cccc;
+
+    fs::write(
+        &eval_path,
+        format!(
+            "{{\"label\":\"video_mme_01\",\"sha256\":\"{eval_sha}\",\"keyframes\":[{{\"phash64\":{h1}}},{{\"phash64\":{h2}}},{{\"phash64\":{h3}}}],\"audio\":{{\"embedding\":[0.8,0.6,0.0,0.0]}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &samples_path,
+        format!(
+            concat!(
+                "{{\"keyframes\":[{{\"timestamp_ms\":0,\"phash64\":{h1}}}]}}\n",
+                "{{\"sha256\":\"{eval_sha}\"}}\n",
+                "{{\"keyframes\":[{{\"timestamp_ms\":1000,\"phash64\":{h1}}},{{\"timestamp_ms\":3000,\"phash64\":{h2}}},{{\"timestamp_ms\":6000,\"phash64\":{h3}}}]}}\n",
+                "{{\"audio\":{{\"embedding\":[0.79,0.61,0.02,0.0]}}}}\n"
+            ),
+            eval_sha = eval_sha,
+            h1 = h1,
+            h2 = h2,
+            h3 = h3
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_decontam");
+
+    let build_out = Command::new(bin)
+        .args([
+            "video",
+            "build",
+            "--input",
+            eval_path.to_str().unwrap(),
+            "--output",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "video build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json: Value = serde_json::from_slice(&build_out.stdout).unwrap();
+    assert_eq!(build_json["eval_video_count"], 1);
+    assert_eq!(build_json["has_keyframes_vdecn"], true);
+    assert_eq!(build_json["has_audio_adecn"], true);
+
+    let inspect_out = Command::new(bin)
+        .args(["video", "inspect", bundle_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    let inspect_json: Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    assert_eq!(inspect_json["exact_count"], 1);
+    assert_eq!(inspect_json["sha256"].as_str().unwrap().len(), 64);
+
+    let check_out = Command::new(bin)
+        .args([
+            "video",
+            "check",
+            "--index",
+            bundle_dir.to_str().unwrap(),
+            "--input",
+            samples_path.to_str().unwrap(),
+            "--output",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "video check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    let rows: Vec<Value> = fs::read_to_string(&out_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["contaminated"], false); // single stray frame suppressed!
+    assert_eq!(rows[1]["contaminated"], true);
+    assert_eq!(rows[1]["reasons"][0]["kind"], "exact_sha256");
+    assert_eq!(rows[2]["contaminated"], true);
+    assert_eq!(rows[2]["reasons"][0]["kind"], "temporal_keyframe_match");
+    assert_eq!(rows[3]["contaminated"], true);
+    assert_eq!(rows[3]["reasons"][0]["kind"], "audio_track_match");
+    assert_eq!(rows[0]["index_sha256"], inspect_json["sha256"]);
+}

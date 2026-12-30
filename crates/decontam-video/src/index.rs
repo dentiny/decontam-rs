@@ -1,14 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use decontam_audio::{AudioDecontamIndex, AudioMatchReason, AudioSample, EvalAudio};
-use decontam_core::{sha256_bytes, Result};
+use decontam_core::{sha256_bytes, DecontamError, LabelInterner, Result};
 use decontam_text::TextDecontamIndex;
 use decontam_vision::{EvalImage, ImageSample, VisionDecontamIndex, VisionMatchReason};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::VideoConfig;
+use crate::format::{
+    VideoIndexMetadata, AUDIO_CONTAINER_FILE, KEYFRAMES_CONTAINER_FILE, VIDEO_CONTAINER_FILE,
+};
+use crate::writer::{write_vddecn_file, VideoExactWriteEntry};
 
 /// One sampled keyframe inside a [`VideoSample`] with its playback timestamp in milliseconds.
 #[derive(Debug, Clone, Default)]
@@ -66,10 +71,10 @@ pub struct VideoScreenResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TemporalConsensus {
-    matched_frames: usize,
-    window_start_ms: u64,
-    window_end_ms: u64,
+pub(crate) struct TemporalConsensus {
+    pub matched_frames: usize,
+    pub window_start_ms: u64,
+    pub window_end_ms: u64,
 }
 
 /// Unified 3-layer video decontamination engine composing `decontam-vision` and `decontam-audio`:
@@ -250,11 +255,59 @@ impl VideoDecontamIndex {
     pub fn screen_batch(&self, samples: &[VideoSample]) -> Result<Vec<VideoScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
     }
+
+    /// Persist this video index atomically as a self-contained bundle directory:
+    /// - `video.vddecn` (exact video SHA-256 + bundle manifest)
+    /// - `keyframes.vdecn` (when keyframe features are present)
+    /// - `audio.adecn` (when audio track features are present)
+    pub fn save_to_dir(&self, dir: impl AsRef<Path>) -> Result<()> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir).map_err(|source| DecontamError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+
+        let has_keyframes_vdecn = match &self.vision {
+            Some(v) if v.exact_count() > 0 || v.phash_count() > 0 || v.vector_count() > 0 => {
+                v.save_to_path(dir.join(KEYFRAMES_CONTAINER_FILE))?;
+                true
+            }
+            _ => false,
+        };
+
+        let has_audio_adecn = match &self.audio {
+            Some(a) if a.exact_count() > 0 || a.acoustic_count() > 0 || a.vector_count() > 0 => {
+                a.save_to_path(dir.join(AUDIO_CONTAINER_FILE))?;
+                true
+            }
+            _ => false,
+        };
+
+        let mut interner = LabelInterner::default();
+        let mut exact_sorted: Vec<VideoExactWriteEntry> =
+            Vec::with_capacity(self.exact_sha256.len());
+        for (&digest, label) in &self.exact_sha256 {
+            exact_sorted.push(VideoExactWriteEntry {
+                digest,
+                label_id: interner.intern(label)?,
+            });
+        }
+        exact_sorted.sort_unstable_by_key(|e| e.digest);
+
+        let metadata = VideoIndexMetadata {
+            labels: interner.into_labels(),
+            eval_video_count: self.eval_video_count,
+            has_keyframes_vdecn,
+            has_audio_adecn,
+        };
+
+        write_vddecn_file(&dir.join(VIDEO_CONTAINER_FILE), &exact_sorted, &metadata)
+    }
 }
 
 /// Two-pointer sliding window over sorted frame timestamps returning the densest window
 /// meeting `min_frames` within `window_ms` (or spanning the entire video if `window_ms` is `None`).
-fn find_temporal_consensus(
+pub(crate) fn find_temporal_consensus(
     timestamps: &mut [u64],
     min_frames: usize,
     window_ms: Option<u64>,

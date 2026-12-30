@@ -175,6 +175,27 @@ cargo run --release -- audio check \
   --output audio_results.jsonl
 ```
 
+### Video (`video.vddecn` + `keyframes.vdecn` + `audio.adecn` Bundle)
+
+```bash
+# 1. Build a self-contained mmap video index bundle directory
+cargo run --release -- video build \
+  --input eval_videos.jsonl \
+  --output video_bundle/
+
+# 2. Inspect bundle manifest and SHA-256 receipt
+cargo run --release -- video inspect video_bundle/
+
+# 3. Screen a JSONL video manifest with temporal keyframe consensus + audio/ASR bridge
+cargo run --release -- video check \
+  --index video_bundle/ \
+  --text-index bench.decn \
+  --input video_samples.jsonl \
+  --output video_results.jsonl \
+  --min-matching-frames 3 \
+  --window-ms 10000
+```
+
 ## Library Quickstart
 
 ### Text
