@@ -175,6 +175,13 @@ impl PhashIndex {
         self.hashes.is_empty()
     }
 
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.hashes
+            .iter()
+            .zip(self.labels.iter())
+            .map(|(&h, l)| (h, l.as_str()))
+    }
+
     /// Insert one benchmark image pHash and its benchmark/source label.
     pub fn insert(&mut self, hash: u64, label: impl Into<String>) {
         let idx = self.hashes.len();

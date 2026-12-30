@@ -52,6 +52,14 @@ impl VectorIndex {
         self.labels.is_empty()
     }
 
+    pub(crate) fn data(&self) -> &[f32] {
+        &self.data
+    }
+
+    pub(crate) fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
     /// L2-normalize and append one benchmark embedding with its label (fail-closed on bad input).
     pub fn insert(&mut self, embedding: &[f32], label: impl Into<String>) -> Result<()> {
         let unit = l2_normalize(embedding, self.dim)?;
@@ -106,7 +114,7 @@ impl VectorIndex {
 }
 
 /// Validate dimension, finiteness, and non-zero L2 norm, returning a unit-length copy.
-fn l2_normalize(vec: &[f32], expected_dim: usize) -> Result<Vec<f32>> {
+pub(crate) fn l2_normalize(vec: &[f32], expected_dim: usize) -> Result<Vec<f32>> {
     if vec.len() != expected_dim {
         return Err(DecontamError::InvalidConfig(format!(
             "embedding dimension mismatch: got {}, expected {expected_dim}",

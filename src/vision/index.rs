@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use crate::error::Result;
 use crate::vision::config::VisionConfig;
 use crate::vision::phash::{compute_dct_phash64, PhashIndex};
 use crate::vision::vector::VectorIndex;
+use crate::vision::writer::{write_vdecn_file, LabelInterner, VisionWritePayload};
 
 /// Compute the 32-byte SHA-256 digest of raw image bytes.
 pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -85,6 +87,7 @@ pub struct VisionDecontamIndex {
     exact_sha256: HashMap<[u8; 32], String>,
     phash: PhashIndex,
     vector: Option<VectorIndex>,
+    eval_image_count: u64,
 }
 
 impl VisionDecontamIndex {
@@ -102,6 +105,7 @@ impl VisionDecontamIndex {
             exact_sha256: HashMap::new(),
             phash: PhashIndex::new(),
             vector,
+            eval_image_count: 0,
         })
     }
 
@@ -123,6 +127,7 @@ impl VisionDecontamIndex {
 
     /// Insert one benchmark image into all enabled layers for which features are provided.
     pub fn add_eval_image(&mut self, img: &EvalImage) -> Result<()> {
+        self.eval_image_count += 1;
         if self.config.check_exact_sha256 {
             let digest = img
                 .sha256
@@ -219,5 +224,45 @@ impl VisionDecontamIndex {
     /// Screen a batch of image samples in parallel using Rayon.
     pub fn screen_batch(&self, samples: &[ImageSample]) -> Result<Vec<VisionScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
+    }
+
+    /// Persist all indexed layers atomically to a `.vdecn` file suitable for read-only `mmap` sharing.
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
+        let mut interner = LabelInterner::default();
+
+        let mut exact_sorted: Vec<([u8; 32], u32)> = Vec::with_capacity(self.exact_sha256.len());
+        for (&digest, label) in &self.exact_sha256 {
+            exact_sorted.push((digest, interner.intern(label)?));
+        }
+        exact_sorted.sort_unstable_by_key(|(d, _)| *d);
+
+        let mut phash_entries: Vec<(u64, u32)> = Vec::with_capacity(self.phash.len());
+        for (hash, label) in self.phash.entries() {
+            phash_entries.push((hash, interner.intern(label)?));
+        }
+
+        let (embedding_dim, vector_data, vector_label_ids) = match &self.vector {
+            Some(v) if !v.is_empty() => {
+                let mut lids = Vec::with_capacity(v.len());
+                for label in v.labels() {
+                    lids.push(interner.intern(label)?);
+                }
+                (v.dim() as u32, v.data(), lids)
+            }
+            _ => (0u32, &[][..], Vec::new()),
+        };
+
+        write_vdecn_file(
+            path.as_ref(),
+            VisionWritePayload {
+                embedding_dim,
+                eval_image_count: self.eval_image_count,
+                exact_sorted: &exact_sorted,
+                phash_entries: &phash_entries,
+                vector_data,
+                vector_label_ids: &vector_label_ids,
+                labels: interner.into_labels(),
+            },
+        )
     }
 }
