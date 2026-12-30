@@ -1,10 +1,44 @@
-[package]
-name = "decontam-rs"
+[workspace]
+members = [
+    ".",
+    "crates/decontam-core",
+    "crates/decontam-norm",
+    "crates/decontam-text",
+    "crates/decontam-vision",
+    "crates/decontam-audio",
+]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "Fast, mmap-backed n-gram & multi-defense benchmark decontamination library and CLI in Rust."
 license = "MIT"
 repository = "https://github.com/dentiny/decontam-rs"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+decontam-core = { path = "crates/decontam-core" }
+decontam-norm = { path = "crates/decontam-norm" }
+decontam-text = { path = "crates/decontam-text" }
+decontam-vision = { path = "crates/decontam-vision" }
+decontam-audio = { path = "crates/decontam-audio" }
+
+[package]
+name = "decontam-rs"
+description = "Fast, mmap-backed multimodal (text, vision, audio) benchmark decontamination library and CLI in Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 keywords = ["decontamination", "llm", "nlp", "ngram", "mmap"]
 categories = ["text-processing", "science", "command-line-utilities"]
 
@@ -17,14 +51,14 @@ name = "decontam"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
-memmap2 = "0.9"
-rayon = "1.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-thiserror = "2"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+clap.workspace = true
+decontam-audio.workspace = true
+decontam-core.workspace = true
+decontam-norm.workspace = true
+decontam-text.workspace = true
+decontam-vision.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

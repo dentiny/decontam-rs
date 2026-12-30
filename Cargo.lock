@@ -164,18 +164,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "decontam-audio"
+version = "0.1.0"
+dependencies = [
+ "decontam-core",
+ "decontam-text",
+ "memmap2",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "decontam-core"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "decontam-norm"
+version = "0.1.0"
+dependencies = [
+ "xxhash-rust",
+]
+
+[[package]]
 name = "decontam-rs"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "decontam-audio",
+ "decontam-core",
+ "decontam-norm",
+ "decontam-text",
+ "decontam-vision",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "decontam-text"
+version = "0.1.0"
+dependencies = [
+ "decontam-core",
+ "decontam-norm",
  "memmap2",
  "rayon",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror",
- "xxhash-rust",
+]
+
+[[package]]
+name = "decontam-vision"
+version = "0.1.0"
+dependencies = [
+ "decontam-core",
+ "memmap2",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

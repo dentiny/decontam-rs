@@ -1,0 +1,10 @@
+[package]
+name = "decontam-norm"
+description = "Unicode text, URL, and repository normalization plus zero-copy TokenizedText and XXH3-64 hashing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xxhash-rust.workspace = true

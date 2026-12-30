@@ -1,0 +1,19 @@
+[package]
+name = "decontam-text"
+description = "Fast, read-only mmap (.decn) text benchmark decontamination with 16-bit prefix buckets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+decontam-core.workspace = true
+decontam-norm.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
