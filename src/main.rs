@@ -1,3 +1,4 @@
+mod cli_audio;
 mod cli_vision;
 
 use std::fs::File;
@@ -8,6 +9,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+use cli_audio::{run_audio, AudioCommands};
 use cli_vision::{run_vision, VisionCommands};
 
 use decontam_rs::text::{
@@ -117,6 +119,12 @@ enum Commands {
     Vision {
         #[command(subcommand)]
         command: VisionCommands,
+    },
+
+    /// Audio decontamination commands (`build`, `inspect`, `check`) over `.adecn` mmap indexes.
+    Audio {
+        #[command(subcommand)]
+        command: AudioCommands,
     },
 }
 
@@ -366,5 +374,6 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Vision { command } => run_vision(command),
+        Commands::Audio { command } => run_audio(command),
     }
 }

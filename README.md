@@ -4,7 +4,7 @@ Fast, fail-closed **text, vision, and audio** benchmark decontamination library 
 
 - **Text**: compiles evaluation / holdout corpora into a compact, sorted `.decn` binary index so multiple worker processes on the same host share a single read-only copy through OS Page Cache and screen documents in parallel.
 - **Vision**: screens images through a 3-layer funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming search with 4-band Multi-Index Hashing), and contiguous L2-normalized semantic vector cosine similarity — backed by read-only `mmap` `.vdecn` indexes.
-- **Audio**: screens audio clips through a 4-layer funnel — exact byte SHA-256, pure-Rust FFT Haitsma-Kalker acoustic sub-fingerprints with Shazam-style time-offset voting, L2-normalized audio embeddings, and an ASR transcript bridge into the `.decn` text engine.
+- **Audio**: screens audio clips through a 4-layer funnel — exact byte SHA-256, pure-Rust FFT Haitsma-Kalker acoustic sub-fingerprints with Shazam-style time-offset voting, L2-normalized audio embeddings, and an ASR transcript bridge into the `.decn` text engine — backed by read-only `mmap` `.adecn` indexes.
 
 ## Text Decontamination: How It Works
 
@@ -99,6 +99,10 @@ Unlike static images, audio is a time-series waveform where a short benchmark ut
 3. **Layer 3: Semantic Audio Vector Cosine Similarity** — reuses `VectorIndex` for CLAP / WavLM / Whisper encoder embeddings.
 4. **Layer 4: ASR Transcript Bridge** — optionally attaches an `Arc<TextDecontamIndex>` so speech transcripts pass directly through the `.decn` 13-gram / short-item / wrapped-paragraph text engine, catching re-recorded speech even when the raw waveform is completely different.
 
+### `.adecn` Persistence & Multi-Process `mmap` Sharing
+- `AudioDecontamIndex::save_to_path` atomically writes an `.adecn` (`ADECN001`) binary index storing string-interned labels, sorted 32-byte SHA-256 digests, clip descriptors + flat `u32` acoustic frames, and row-major L2-normalized `f32` vectors.
+- `MmapAudioIndex::open` validates and maps `.adecn` read-only via OS Page Cache, keeping SHA-256, acoustic `u32` BER checks, and `f32` dot products zero-copy while optionally attaching a `.decn` `TextDecontamIndex` for Layer 4 ASR transcript screening.
+
 ## CLI Quickstart
 
 ### Text (`.decn`)
@@ -139,6 +143,25 @@ cargo run --release -- vision check \
   --output vision_results.jsonl \
   --max-hamming 4 \
   --cosine-threshold 0.92
+```
+
+### Audio (`.adecn`)
+
+```bash
+# 1. Build an .adecn mmap index from a JSONL audio manifest (sha256 / fingerprints / embedding)
+cargo run --release -- audio build \
+  --input eval_audio.jsonl \
+  --output audio.adecn
+
+# 2. Inspect clip/frame counts, embedding dim, and SHA-256 receipt
+cargo run --release -- audio inspect audio.adecn
+
+# 3. Screen a JSONL audio manifest in parallel via read-only mmap + optional .decn ASR bridge
+cargo run --release -- audio check \
+  --index audio.adecn \
+  --text-index bench.decn \
+  --input audio_samples.jsonl \
+  --output audio_results.jsonl
 ```
 
 ## Library Quickstart
@@ -214,9 +237,13 @@ let result = index.screen(&AudioSample {
 assert!(result.contaminated);
 ```
 
-## Testing
+## Benchmarking & Testing
 
 ```bash
+# Run the release multimodal throughput benchmark (16-bit PrefixBuckets, Text, Vision, Audio)
+cargo run --release --example bench
+
+# Format, lint, and run all unit / integration / CLI tests
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets

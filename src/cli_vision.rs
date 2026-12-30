@@ -131,7 +131,7 @@ struct VisionInspectOutput {
     eval_image_count: u64,
 }
 
-fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
+pub(crate) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
     let trimmed = hex.trim();
     if trimmed.len() != 64 {
         return Err(DecontamError::InvalidConfig(format!(
