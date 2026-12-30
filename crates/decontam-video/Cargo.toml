@@ -1,0 +1,15 @@
+[package]
+name = "decontam-video"
+description = "Video benchmark decontamination combining exact SHA-256, temporal sliding-window keyframe consensus (decontam-vision), and audio/ASR track screening (decontam-audio)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+decontam-audio.workspace = true
+decontam-core.workspace = true
+decontam-text.workspace = true
+decontam-vision.workspace = true
+rayon.workspace = true
+serde.workspace = true

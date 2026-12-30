@@ -1,10 +1,11 @@
 # decontam-rs
 
-Fast, fail-closed **text, vision, and audio** benchmark decontamination library and CLI in Rust.
+Fast, fail-closed **text, vision, audio, and video** benchmark decontamination library and CLI in Rust.
 
-- **Text**: compiles evaluation / holdout corpora into a compact, sorted `.decn` binary index so multiple worker processes on the same host share a single read-only copy through OS Page Cache and screen documents in parallel.
-- **Vision**: screens images through a 3-layer funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming search with 4-band Multi-Index Hashing), and contiguous L2-normalized semantic vector cosine similarity — backed by read-only `mmap` `.vdecn` indexes.
-- **Audio**: screens audio clips through a 4-layer funnel — exact byte SHA-256, pure-Rust FFT Haitsma-Kalker acoustic sub-fingerprints with Shazam-style time-offset voting, L2-normalized audio embeddings, and an ASR transcript bridge into the `.decn` text engine — backed by read-only `mmap` `.adecn` indexes.
+- **Text (`decontam-text`)**: compiles evaluation / holdout corpora into a compact, sorted `.decn` binary index with 16-bit prefix buckets so multiple worker processes share one read-only copy through OS Page Cache.
+- **Vision (`decontam-vision`)**: 3-layer image funnel — exact byte SHA-256, pure-Rust 2D-DCT `pHash-64` (`POPCNT` Hamming + 4-band MIH), and contiguous L2-normalized semantic vectors — backed by `.vdecn` `mmap`.
+- **Audio (`decontam-audio`)**: 4-layer audio funnel — exact byte SHA-256, pure-Rust FFT Haitsma-Kalker acoustic sub-fingerprints with Shazam-style time-offset voting, L2 audio embeddings, and `.decn` ASR transcript bridging — backed by `.adecn` `mmap`.
+- **Video (`decontam-video`)**: 3-layer video funnel — exact byte SHA-256, temporal sliding-window keyframe consensus over `decontam-vision` (suppressing single-frame false positives), and audio/ASR track screening over `decontam-audio`.
 
 ## Text Decontamination: How It Works
 
@@ -102,6 +103,16 @@ Unlike static images, audio is a time-series waveform where a short benchmark ut
 ### `.adecn` Persistence & Multi-Process `mmap` Sharing
 - `AudioDecontamIndex::save_to_path` atomically writes an `.adecn` (`ADECN001`) binary index storing string-interned labels, sorted 32-byte SHA-256 digests, clip descriptors + flat `u32` acoustic frames, and row-major L2-normalized `f32` vectors.
 - `MmapAudioIndex::open` validates and maps `.adecn` read-only via OS Page Cache, keeping SHA-256, acoustic `u32` BER checks, and `f32` dot products zero-copy while optionally attaching a `.decn` `TextDecontamIndex` for Layer 4 ASR transcript screening.
+
+## Video Decontamination: How It Works
+
+`VideoDecontamIndex` composes `decontam-vision` and `decontam-audio` into a **3-layer video funnel**:
+
+1. **Layer 1: Exact Video SHA-256** — `O(1)` detection of verbatim `.mp4`/`.mkv`/`.webm` copies.
+2. **Layer 2: Temporal Sliding-Window Keyframe Consensus (`TemporalKeyframeConfig`)**
+   - Screens sampled keyframes through `VisionDecontamIndex` (Exact SHA-256, `pHash-64`, semantic vectors), grouping hits by benchmark video label and timestamp (`timestamp_ms`).
+   - Runs an `O(K log K)` two-pointer sliding window requiring at least `min_matching_frames` (default `3`) distinct frames matching the **same** benchmark video within `window_ms` (default `10_000` ms) — suppressing stray single-frame false positives (black fades, title cards, logos) while catching embedded benchmark clips inside long videos.
+3. **Layer 3: Audio Track & ASR Transcript Screening** — routes the video's audio track and optional ASR transcript through `AudioDecontamIndex` + `.decn` `TextDecontamIndex`, catching visually re-edited or dubbed copies.
 
 ## CLI Quickstart
 
