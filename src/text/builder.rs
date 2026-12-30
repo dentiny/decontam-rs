@@ -5,8 +5,9 @@ use crate::norm::{DefaultNormalizer, TextNormalizer};
 use crate::text::config::{BuildSummary, BuilderConfig, EvalItem};
 use crate::text::format::{IndexHeader, IndexMetadata};
 use crate::text::long_text::LongTextCollector;
-use crate::text::misc::{write_decn_file, SourceMetaCollector};
+use crate::text::misc::SourceMetaCollector;
 use crate::text::short_text::ShortTextCollector;
+use crate::text::writer::write_decn_file;
 
 /// Compiles benchmark / holdout corpora into a sorted, deduplicated, mmap-ready `.decn` file.
 #[derive(Debug)]
