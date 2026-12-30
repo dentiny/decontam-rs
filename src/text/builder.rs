@@ -14,61 +14,135 @@ use crate::text::format::{IndexHeader, IndexMetadata, MAX_NGRAM_ORDER, MIN_NGRAM
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Configuration for compiling a `.decn` text decontamination index.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configuration for word-level sliding n-gram indexing (primary defense).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NgramConfig {
+    /// Number of consecutive tokens per sliding window (default: 13).
+    pub order: usize,
+}
+
+impl Default for NgramConfig {
+    fn default() -> Self {
+        Self { order: 13 }
+    }
+}
+
+impl NgramConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_NGRAM_ORDER..=MAX_NGRAM_ORDER).contains(&self.order) {
+            return Err(DecontamError::InvalidConfig(format!(
+                "ngram.order must be in [{MIN_NGRAM_ORDER}, {MAX_NGRAM_ORDER}], got {}",
+                self.order
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for character-level wrapped-paragraph indexing (resilient to PDF/OCR line breaks
+/// and whitespace-free languages).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WrappedParagraphConfig {
+    /// Compact alphanumeric character window length (default: 80).
+    pub window_chars: usize,
+    /// Sampling stride in characters when indexing eval items (default: 20).
+    pub stride_chars: usize,
+    /// Maximum document frequency allowed before dropping a window as boilerplate (default: 5).
+    pub max_doc_freq: usize,
+}
+
+impl Default for WrappedParagraphConfig {
+    fn default() -> Self {
+        Self {
+            window_chars: 80,
+            stride_chars: 20,
+            max_doc_freq: 5,
+        }
+    }
+}
+
+impl WrappedParagraphConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.window_chars == 0 {
+            return Err(DecontamError::InvalidConfig(
+                "wrapped_paragraph.window_chars must be >= 1 (set wrapped_paragraph = None to disable)".to_owned(),
+            ));
+        }
+        if self.stride_chars == 0 {
+            return Err(DecontamError::InvalidConfig(
+                "wrapped_paragraph.stride_chars must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_doc_freq == 0 {
+            return Err(DecontamError::InvalidConfig(
+                "wrapped_paragraph.max_doc_freq must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for short-item fallback indexing (eval items with fewer than `ngram.order` tokens).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShortItemConfig {
+    /// Minimum normalized character length required to index a short item (default: 15).
+    pub min_chars: usize,
+    /// Maximum document frequency allowed before dropping a short item as generic phrasing (default: 3).
+    pub max_doc_freq: usize,
+}
+
+impl Default for ShortItemConfig {
+    fn default() -> Self {
+        Self {
+            min_chars: 15,
+            max_doc_freq: 3,
+        }
+    }
+}
+
+impl ShortItemConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_doc_freq == 0 {
+            return Err(DecontamError::InvalidConfig(
+                "short_item.max_doc_freq must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Top-level configuration for compiling a `.decn` text decontamination index.
+///
+/// Each optional defense uses `Option<...>` rather than magic zeros or boolean flags:
+/// pass `None` to disable it cleanly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuilderConfig {
-    /// N-gram token window size (default: 13).
-    pub ngram_order: usize,
-    /// Character window length for wrapped-paragraph matching (`0` disables it).
-    pub wrapped_window_chars: usize,
-    /// Stride (in characters) when sampling wrapped-paragraph windows from eval items.
-    pub wrapped_stride_chars: usize,
-    /// Maximum document frequency allowed for a wrapped window before dropping as boilerplate.
-    pub max_wrapped_doc_freq: usize,
-    /// Whether to build the short-item fallback index for items shorter than `ngram_order` tokens.
-    pub enable_short_item_fallback: bool,
-    /// Minimum normalized character length for a short item to be indexed.
-    pub min_short_item_chars: usize,
-    /// Maximum document frequency allowed for a short item before dropping as generic phrasing.
-    pub max_short_item_doc_freq: usize,
+    /// Primary word-level sliding n-gram index.
+    pub ngram: NgramConfig,
+    /// Optional character-level wrapped-paragraph index (`None` disables it).
+    pub wrapped_paragraph: Option<WrappedParagraphConfig>,
+    /// Optional short-item fallback index (`None` disables it).
+    pub short_item: Option<ShortItemConfig>,
 }
 
 impl Default for BuilderConfig {
     fn default() -> Self {
         Self {
-            ngram_order: 13,
-            wrapped_window_chars: 80,
-            wrapped_stride_chars: 20,
-            max_wrapped_doc_freq: 5,
-            enable_short_item_fallback: true,
-            min_short_item_chars: 15,
-            max_short_item_doc_freq: 3,
+            ngram: NgramConfig::default(),
+            wrapped_paragraph: Some(WrappedParagraphConfig::default()),
+            short_item: Some(ShortItemConfig::default()),
         }
     }
 }
 
 impl BuilderConfig {
     pub fn validate(&self) -> Result<()> {
-        if !(MIN_NGRAM_ORDER..=MAX_NGRAM_ORDER).contains(&self.ngram_order) {
-            return Err(DecontamError::InvalidConfig(format!(
-                "ngram_order must be in [{MIN_NGRAM_ORDER}, {MAX_NGRAM_ORDER}], got {}",
-                self.ngram_order
-            )));
+        self.ngram.validate()?;
+        if let Some(wp) = &self.wrapped_paragraph {
+            wp.validate()?;
         }
-        if self.wrapped_window_chars > 0 && self.wrapped_stride_chars == 0 {
-            return Err(DecontamError::InvalidConfig(
-                "wrapped_stride_chars must be >= 1 when wrapped_window_chars > 0".to_owned(),
-            ));
-        }
-        if self.max_wrapped_doc_freq == 0 {
-            return Err(DecontamError::InvalidConfig(
-                "max_wrapped_doc_freq must be >= 1".to_owned(),
-            ));
-        }
-        if self.max_short_item_doc_freq == 0 {
-            return Err(DecontamError::InvalidConfig(
-                "max_short_item_doc_freq must be >= 1".to_owned(),
-            ));
+        if let Some(si) = &self.short_item {
+            si.validate()?;
         }
         Ok(())
     }
@@ -79,7 +153,7 @@ impl BuilderConfig {
 pub struct EvalItem {
     /// Primary question / prompt / problem text.
     pub text: String,
-    /// Optional multiple-choice options (combined with `text` when `text` is shorter than `ngram_order`).
+    /// Optional multiple-choice options (combined with `text` when `text` is shorter than `ngram.order`).
     #[serde(default)]
     pub choices: Vec<String>,
     /// Optional source URL belonging to the benchmark.
@@ -183,7 +257,7 @@ impl<N: TextNormalizer> TextIndexBuilder<N> {
         }
     }
 
-    /// Ingest one benchmark / holdout item into all applicable defense sections.
+    /// Ingest one benchmark / holdout item into all enabled defense sections.
     pub fn add_eval_item(&mut self, item: &EvalItem) {
         self.eval_item_count += 1;
 
@@ -198,45 +272,53 @@ impl<N: TextNormalizer> TextIndexBuilder<N> {
         }
 
         let tokens = self.normalizer.tokenize(&item.text);
-        let primary_ngrams = self.add_ngrams(&tokens);
         self.add_wrapped_windows(&item.text);
 
-        if primary_ngrams == 0 && !tokens.is_empty() {
-            // For short multiple-choice questions, also index question + choices combined.
-            if !item.choices.is_empty() {
-                let mut combined = item.text.clone();
-                for choice in &item.choices {
-                    let trimmed = choice.trim();
-                    if !trimmed.is_empty() {
-                        combined.push(' ');
-                        combined.push_str(trimmed);
-                    }
-                }
-                let combined_tokens = self.normalizer.tokenize(&combined);
-                self.add_ngrams(&combined_tokens);
-                self.add_wrapped_windows(&combined);
-            }
+        if tokens.len() >= self.config.ngram.order {
+            // Case A (long item): slide word-level n-gram windows directly.
+            self.add_ngrams(&tokens);
+        } else if !tokens.is_empty() {
+            // Case B (short item): try question + choices and register short-item fallback.
+            self.index_short_item(&tokens, item);
+        }
+    }
 
-            // Short-item fallback: requires >= 3 tokens (for 3-token prefix filter) and min char length.
-            if self.config.enable_short_item_fallback
-                && tokens.len() >= 3
-                && tokens.len() < 64
-                && tokens.as_str().chars().count() >= self.config.min_short_item_chars
-            {
-                if let (Some(prefix3_hash), Some(full_hash)) = (
-                    tokens.window_hash(0, 3),
-                    tokens.window_hash(0, tokens.len()),
-                ) {
-                    let entry = self
-                        .short_candidates
-                        .entry(full_hash)
-                        .or_insert(ShortCandidate {
-                            prefix3_hash,
-                            token_len: tokens.len(),
-                            doc_freq: 0,
-                        });
-                    entry.doc_freq += 1;
+    fn index_short_item(&mut self, tokens: &TokenizedText, item: &EvalItem) {
+        if !item.choices.is_empty() {
+            let mut combined = item.text.clone();
+            for choice in &item.choices {
+                let trimmed = choice.trim();
+                if !trimmed.is_empty() {
+                    combined.push(' ');
+                    combined.push_str(trimmed);
                 }
+            }
+            let combined_tokens = self.normalizer.tokenize(&combined);
+            self.add_ngrams(&combined_tokens);
+            self.add_wrapped_windows(&combined);
+        }
+
+        let Some(short_cfg) = &self.config.short_item else {
+            return;
+        };
+
+        if tokens.len() >= 3
+            && tokens.len() < 64
+            && tokens.as_str().chars().count() >= short_cfg.min_chars
+        {
+            if let (Some(prefix3_hash), Some(full_hash)) = (
+                tokens.window_hash(0, 3),
+                tokens.window_hash(0, tokens.len()),
+            ) {
+                let entry = self
+                    .short_candidates
+                    .entry(full_hash)
+                    .or_insert(ShortCandidate {
+                        prefix3_hash,
+                        token_len: tokens.len(),
+                        doc_freq: 0,
+                    });
+                entry.doc_freq += 1;
             }
         }
     }
@@ -244,21 +326,21 @@ impl<N: TextNormalizer> TextIndexBuilder<N> {
     fn add_ngrams(&mut self, tokens: &TokenizedText) -> usize {
         let before = self.ngram_hashes.len();
         self.ngram_hashes
-            .extend(tokens.ngram_hashes(self.config.ngram_order));
+            .extend(tokens.ngram_hashes(self.config.ngram.order));
         self.ngram_hashes.len() - before
     }
 
     fn add_wrapped_windows(&mut self, text: &str) {
-        let win = self.config.wrapped_window_chars;
-        if win == 0 {
+        let Some(wp_cfg) = &self.config.wrapped_paragraph else {
             return;
-        }
+        };
+        let win = wp_cfg.window_chars;
+        let stride = wp_cfg.stride_chars;
         let compact = self.normalizer.compact_alnum(text);
         let chars: Vec<char> = compact.chars().collect();
         if chars.len() < win {
             return;
         }
-        let stride = self.config.wrapped_stride_chars;
         let mut seen_in_doc = HashSet::new();
         let mut pos = 0usize;
         while pos + win <= chars.len() {
@@ -295,24 +377,30 @@ impl<N: TextNormalizer> TextIndexBuilder<N> {
         self.ngram_hashes.sort_unstable();
         self.ngram_hashes.dedup();
 
-        let mut wrapped_hashes: Vec<u64> = self
-            .wrapped_doc_freq
-            .into_iter()
-            .filter(|&(_, freq)| freq <= self.config.max_wrapped_doc_freq)
-            .map(|(h, _)| h)
-            .collect();
+        let (wrapped_window_chars, mut wrapped_hashes) = match &self.config.wrapped_paragraph {
+            Some(wp_cfg) => {
+                let hashes: Vec<u64> = self
+                    .wrapped_doc_freq
+                    .into_iter()
+                    .filter(|&(_, freq)| freq <= wp_cfg.max_doc_freq)
+                    .map(|(h, _)| h)
+                    .collect();
+                (wp_cfg.window_chars as u32, hashes)
+            }
+            None => (0u32, Vec::new()),
+        };
         wrapped_hashes.sort_unstable();
 
         let mut short_prefix3 = Vec::new();
         let mut short_full = Vec::new();
         let mut short_lengths_mask = 0u64;
-        for (full_hash, cand) in self.short_candidates {
-            if cand.doc_freq <= self.config.max_short_item_doc_freq
-                && (1..64).contains(&cand.token_len)
-            {
-                short_prefix3.push(cand.prefix3_hash);
-                short_full.push(full_hash);
-                short_lengths_mask |= 1u64 << cand.token_len;
+        if let Some(short_cfg) = &self.config.short_item {
+            for (full_hash, cand) in self.short_candidates {
+                if cand.doc_freq <= short_cfg.max_doc_freq && (1..64).contains(&cand.token_len) {
+                    short_prefix3.push(cand.prefix3_hash);
+                    short_full.push(full_hash);
+                    short_lengths_mask |= 1u64 << cand.token_len;
+                }
             }
         }
         short_prefix3.sort_unstable();
@@ -344,8 +432,8 @@ impl<N: TextNormalizer> TextIndexBuilder<N> {
         })?;
 
         let header = IndexHeader {
-            ngram_order: self.config.ngram_order as u32,
-            wrapped_window_chars: self.config.wrapped_window_chars as u32,
+            ngram_order: self.config.ngram.order as u32,
+            wrapped_window_chars,
             short_lengths_mask,
             ngram_count: self.ngram_hashes.len() as u64,
             wrapped_count: wrapped_hashes.len() as u64,
@@ -393,7 +481,7 @@ impl<N: TextNormalizer> TextIndexBuilder<N> {
         Ok(BuildSummary {
             eval_item_count: self.eval_item_count,
             normalizer_version,
-            ngram_order: self.config.ngram_order,
+            ngram_order: self.config.ngram.order,
             ngram_count: self.ngram_hashes.len(),
             wrapped_count: wrapped_hashes.len(),
             short_item_count: short_full.len(),
@@ -414,9 +502,9 @@ mod tests {
     use crate::text::format::{binary_search_le_u64, HEADER_SIZE};
 
     #[test]
-    fn config_validation_rejects_invalid_values() {
+    fn config_validation_rejects_invalid_subconfigs() {
         let bad_order = BuilderConfig {
-            ngram_order: 2,
+            ngram: NgramConfig { order: 2 },
             ..Default::default()
         };
         assert!(matches!(
@@ -424,22 +512,28 @@ mod tests {
             Err(DecontamError::InvalidConfig(_))
         ));
 
-        let bad_stride = BuilderConfig {
-            wrapped_window_chars: 40,
-            wrapped_stride_chars: 0,
+        let bad_wrapped = BuilderConfig {
+            wrapped_paragraph: Some(WrappedParagraphConfig {
+                window_chars: 40,
+                stride_chars: 0,
+                max_doc_freq: 5,
+            }),
             ..Default::default()
         };
         assert!(matches!(
-            TextIndexBuilder::new(bad_stride),
+            TextIndexBuilder::new(bad_wrapped),
             Err(DecontamError::InvalidConfig(_))
         ));
 
-        let bad_freq = BuilderConfig {
-            max_short_item_doc_freq: 0,
+        let bad_short = BuilderConfig {
+            short_item: Some(ShortItemConfig {
+                min_chars: 10,
+                max_doc_freq: 0,
+            }),
             ..Default::default()
         };
         assert!(matches!(
-            TextIndexBuilder::new(bad_freq),
+            TextIndexBuilder::new(bad_short),
             Err(DecontamError::InvalidConfig(_))
         ));
     }
@@ -450,9 +544,9 @@ mod tests {
         let out = dir.path().join("bench.decn");
 
         let cfg = BuilderConfig {
-            ngram_order: 5,
-            wrapped_window_chars: 0,
-            ..Default::default()
+            ngram: NgramConfig { order: 5 },
+            wrapped_paragraph: None,
+            short_item: Some(ShortItemConfig::default()),
         };
         let mut builder = TextIndexBuilder::new(cfg).unwrap();
         builder.add_holdout_pattern("  MMLU_TEST  ");
@@ -476,6 +570,7 @@ mod tests {
         assert_eq!(summary.eval_item_count, 2);
         assert_eq!(summary.normalizer_version, DEFAULT_NORMALIZER_VERSION);
         assert_eq!(summary.ngram_count, 5); // 9 tokens - 5 + 1 = 5 unique 5-grams
+        assert_eq!(summary.wrapped_count, 0);
         assert_eq!(summary.url_count, 1);
         assert_eq!(summary.repo_count, 1);
         assert_eq!(summary.canary_count, 1);
@@ -484,6 +579,7 @@ mod tests {
         let bytes = std::fs::read(&out).unwrap();
         let header = IndexHeader::decode(&bytes, &out).unwrap();
         assert_eq!(header.ngram_order, 5);
+        assert_eq!(header.wrapped_window_chars, 0);
         assert_eq!(header.ngram_count, 5);
         assert_eq!(header.url_count, 1);
 
@@ -517,16 +613,16 @@ mod tests {
         let out = dir.path().join("short.decn");
 
         let cfg = BuilderConfig {
-            ngram_order: 8,
-            wrapped_window_chars: 0,
-            enable_short_item_fallback: true,
-            min_short_item_chars: 12,
-            max_short_item_doc_freq: 2,
-            ..Default::default()
+            ngram: NgramConfig { order: 8 },
+            wrapped_paragraph: None,
+            short_item: Some(ShortItemConfig {
+                min_chars: 12,
+                max_doc_freq: 2,
+            }),
         };
         let mut builder = TextIndexBuilder::new(cfg).unwrap();
 
-        // Unique short question (5 tokens < 8) + choices that together reach >= 8 tokens.
+        // Unique short question (6 tokens < 8) + choices that together reach >= 8 tokens.
         builder.add_eval_item(&EvalItem {
             text: "What is the capital of France?".to_owned(),
             choices: vec![
@@ -537,7 +633,7 @@ mod tests {
             ..Default::default()
         });
 
-        // Boilerplate short phrase repeated 3 times (> max_short_item_doc_freq = 2) -> filtered out.
+        // Boilerplate short phrase repeated 3 times (> max_doc_freq = 2) -> filtered out.
         for _ in 0..3 {
             builder.add_eval_item(&EvalItem {
                 text: "Choose the correct answer below".to_owned(),
@@ -561,12 +657,13 @@ mod tests {
         let out = dir.path().join("wrapped.decn");
 
         let cfg = BuilderConfig {
-            ngram_order: 13,
-            wrapped_window_chars: 20,
-            wrapped_stride_chars: 10,
-            max_wrapped_doc_freq: 1,
-            enable_short_item_fallback: false,
-            ..Default::default()
+            ngram: NgramConfig { order: 13 },
+            wrapped_paragraph: Some(WrappedParagraphConfig {
+                window_chars: 20,
+                stride_chars: 10,
+                max_doc_freq: 1,
+            }),
+            short_item: None,
         };
         let mut builder = TextIndexBuilder::new(cfg).unwrap();
 

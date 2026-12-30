@@ -5,4 +5,7 @@
 pub mod builder;
 pub mod format;
 
-pub use builder::{BuildSummary, BuilderConfig, EvalItem, TextIndexBuilder};
+pub use builder::{
+    BuildSummary, BuilderConfig, EvalItem, NgramConfig, ShortItemConfig, TextIndexBuilder,
+    WrappedParagraphConfig,
+};
