@@ -1,0 +1,15 @@
+[package]
+name = "decontam-vision"
+description = "3-layer image decontamination (Exact SHA-256, pure-Rust 2D-DCT pHash-64, L2 cosine vectors) with .vdecn mmap."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+decontam-core.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
