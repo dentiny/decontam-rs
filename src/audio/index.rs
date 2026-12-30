@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audio::config::AudioConfig;
 use crate::audio::fingerprint::{compute_acoustic_fingerprints, AcousticFingerprintIndex};
-use crate::audio::writer::{write_adecn_file, AudioWritePayload};
+use crate::audio::writer::{write_adecn_file, AudioWritePayload, ClipWriteEntry, ExactWriteEntry};
 use crate::error::Result;
 use crate::text::{Document, MatchReason, ScreenOptions, TextDecontamIndex};
 use crate::vision::writer::LabelInterner;
@@ -272,15 +272,21 @@ impl AudioDecontamIndex {
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
         let mut interner = LabelInterner::default();
 
-        let mut exact_sorted: Vec<([u8; 32], u32)> = Vec::with_capacity(self.exact_sha256.len());
+        let mut exact_sorted: Vec<ExactWriteEntry> = Vec::with_capacity(self.exact_sha256.len());
         for (&digest, label) in &self.exact_sha256 {
-            exact_sorted.push((digest, interner.intern(label)?));
+            exact_sorted.push(ExactWriteEntry {
+                digest,
+                label_id: interner.intern(label)?,
+            });
         }
-        exact_sorted.sort_unstable_by_key(|(d, _)| *d);
+        exact_sorted.sort_unstable_by_key(|entry| entry.digest);
 
-        let mut clips: Vec<(&[u32], u32)> = Vec::with_capacity(self.acoustic.len());
-        for (fps, label) in self.acoustic.clips() {
-            clips.push((fps, interner.intern(label)?));
+        let mut clips: Vec<ClipWriteEntry<'_>> = Vec::with_capacity(self.acoustic.len());
+        for clip in self.acoustic.clips() {
+            clips.push(ClipWriteEntry {
+                fingerprints: clip.fingerprints,
+                label_id: interner.intern(clip.label)?,
+            });
         }
 
         let (embedding_dim, vector_data, vector_label_ids) = match &self.vector {

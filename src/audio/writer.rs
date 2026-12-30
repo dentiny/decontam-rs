@@ -8,12 +8,26 @@ use crate::error::{DecontamError, Result};
 
 static AUDIO_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// One sorted exact SHA-256 entry paired with its interned label ID.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExactWriteEntry {
+    pub digest: [u8; 32],
+    pub label_id: u32,
+}
+
+/// One acoustic clip's frame slice paired with its interned label ID.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClipWriteEntry<'a> {
+    pub fingerprints: &'a [u32],
+    pub label_id: u32,
+}
+
 /// Prepared audio payload slices ready for atomic `.adecn` serialization.
 pub(crate) struct AudioWritePayload<'a> {
     pub embedding_dim: u32,
     pub eval_audio_count: u64,
-    pub exact_sorted: &'a [([u8; 32], u32)],
-    pub clips: &'a [(&'a [u32], u32)],
+    pub exact_sorted: &'a [ExactWriteEntry],
+    pub clips: &'a [ClipWriteEntry<'a>],
     pub vector_data: &'a [f32],
     pub vector_label_ids: &'a [u32],
     pub labels: Vec<String>,
@@ -39,8 +53,8 @@ pub(crate) fn write_adecn_file(path: &Path, payload: AudioWritePayload<'_>) -> R
     }
 
     let mut total_fp_frames = 0u64;
-    for &(fps, _) in payload.clips {
-        let len_u32 = u32::try_from(fps.len()).map_err(|_| {
+    for clip in payload.clips {
+        let len_u32 = u32::try_from(clip.fingerprints.len()).map_err(|_| {
             DecontamError::InvalidConfig("single audio clip exceeds u32::MAX frames".to_owned())
         })?;
         total_fp_frames = total_fp_frames.checked_add(len_u32 as u64).ok_or_else(|| {
@@ -81,24 +95,26 @@ pub(crate) fn write_adecn_file(path: &Path, payload: AudioWritePayload<'_>) -> R
         w.write_all(&header.encode()).map_err(write_err)?;
 
         // 1. Exact SHA-256 digests + label IDs
-        for (digest, _) in payload.exact_sorted {
-            w.write_all(digest).map_err(write_err)?;
+        for entry in payload.exact_sorted {
+            w.write_all(&entry.digest).map_err(write_err)?;
         }
-        for &(_, label_id) in payload.exact_sorted {
-            w.write_all(&label_id.to_le_bytes()).map_err(write_err)?;
+        for entry in payload.exact_sorted {
+            w.write_all(&entry.label_id.to_le_bytes())
+                .map_err(write_err)?;
         }
 
         // 2. Acoustic clip descriptors + flat u32 frames
         let mut cur_offset = 0u64;
-        for &(fps, label_id) in payload.clips {
-            let len = fps.len() as u32;
+        for clip in payload.clips {
+            let len = clip.fingerprints.len() as u32;
             w.write_all(&cur_offset.to_le_bytes()).map_err(write_err)?;
             w.write_all(&len.to_le_bytes()).map_err(write_err)?;
-            w.write_all(&label_id.to_le_bytes()).map_err(write_err)?;
+            w.write_all(&clip.label_id.to_le_bytes())
+                .map_err(write_err)?;
             cur_offset += len as u64;
         }
-        for &(fps, _) in payload.clips {
-            for &fp in fps {
+        for clip in payload.clips {
+            for &fp in clip.fingerprints {
                 w.write_all(&fp.to_le_bytes()).map_err(write_err)?;
             }
         }
