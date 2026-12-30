@@ -82,7 +82,13 @@ Unlike text, raw image bytes change completely on JPEG re-encoding, resizing, or
 - Stores L2-normalized benchmark embeddings (e.g., CLIP / SigLIP / DINOv2) in a single flat row-major `Vec<f32>` (`[M, dim]`) for cache-friendly, SIMD auto-vectorized dot products (`a · b >= cosine_threshold`, default `0.92`).
 - Fail-closed on dimension mismatches, zero-norm vectors, and `NaN`/`Inf` values, with lock-free Rayon batching (`screen_batch`).
 
-## CLI Quickstart (Text)
+### `.vdecn` Persistence & Multi-Process `mmap` Sharing
+- `VisionDecontamIndex::save_to_path` atomically writes a `.vdecn` (`VDECN001`) binary index with string-interned labels (`u32` IDs), sorted 32-byte SHA-256 digests, `u64` pHashes, and row-major L2-normalized `f32` vectors.
+- `MmapVisionIndex::open` maps `.vdecn` read-only with fail-closed validation and runs SHA-256 binary search, `POPCNT` pHash scanning, and `f32` dot products directly over OS Page Cache without copying embeddings onto the heap.
+
+## CLI Quickstart
+
+### Text (`.decn`)
 
 ```bash
 # 1. Build a .decn mmap index from a JSONL benchmark file
@@ -100,6 +106,26 @@ cargo run --release -- check \
   --index bench.decn \
   --input corpus.jsonl \
   --output results.jsonl
+```
+
+### Vision (`.vdecn`)
+
+```bash
+# 1. Build a .vdecn mmap index from a JSONL image manifest (sha256 / phash64 / embedding)
+cargo run --release -- vision build \
+  --input eval_images.jsonl \
+  --output vision.vdecn
+
+# 2. Inspect header counts, embedding dim, and SHA-256 receipt
+cargo run --release -- vision inspect vision.vdecn
+
+# 3. Screen a JSONL image sample manifest in parallel via read-only mmap + Rayon
+cargo run --release -- vision check \
+  --index vision.vdecn \
+  --input samples.jsonl \
+  --output vision_results.jsonl \
+  --max-hamming 4 \
+  --cosine-threshold 0.92
 ```
 
 ## Library Quickstart

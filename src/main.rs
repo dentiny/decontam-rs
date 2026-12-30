@@ -1,3 +1,5 @@
+mod cli_vision;
+
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -5,6 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+
+use cli_vision::{run_vision, VisionCommands};
 
 use decontam_rs::text::{
     BuilderConfig, DecnReader, Document, EvalItem, MatchReason, NgramConfig, ScreenOptions,
@@ -107,6 +111,12 @@ enum Commands {
     Inspect {
         /// Path to the `.decn` index file.
         index: PathBuf,
+    },
+
+    /// Vision decontamination commands (`build`, `inspect`, `check`) over `.vdecn` mmap indexes.
+    Vision {
+        #[command(subcommand)]
+        command: VisionCommands,
     },
 }
 
@@ -354,5 +364,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&info)?);
             Ok(())
         }
+
+        Commands::Vision { command } => run_vision(command),
     }
 }
