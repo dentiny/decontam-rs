@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -7,8 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::audio::config::AudioConfig;
 use crate::audio::fingerprint::{compute_acoustic_fingerprints, AcousticFingerprintIndex};
+use crate::audio::writer::{write_adecn_file, AudioWritePayload, ClipWriteEntry, ExactWriteEntry};
 use crate::error::Result;
 use crate::text::{Document, MatchReason, ScreenOptions, TextDecontamIndex};
+use crate::vision::writer::LabelInterner;
 use crate::vision::VectorIndex;
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -94,6 +97,7 @@ pub struct AudioDecontamIndex {
     acoustic: AcousticFingerprintIndex,
     vector: Option<VectorIndex>,
     transcript_index: Option<Arc<TextDecontamIndex>>,
+    eval_audio_count: u64,
 }
 
 impl AudioDecontamIndex {
@@ -118,6 +122,7 @@ impl AudioDecontamIndex {
             acoustic: AcousticFingerprintIndex::new(),
             vector,
             transcript_index,
+            eval_audio_count: 0,
         })
     }
 
@@ -139,6 +144,7 @@ impl AudioDecontamIndex {
 
     /// Insert one benchmark audio item into all enabled audio layers.
     pub fn add_eval_audio(&mut self, item: &EvalAudio) -> Result<()> {
+        self.eval_audio_count += 1;
         if self.config.check_exact_sha256 {
             let digest = item
                 .sha256
@@ -260,5 +266,51 @@ impl AudioDecontamIndex {
     /// Screen a batch of audio samples in parallel using Rayon.
     pub fn screen_batch(&self, samples: &[AudioSample]) -> Result<Vec<AudioScreenResult>> {
         samples.par_iter().map(|s| self.screen(s)).collect()
+    }
+
+    /// Persist all indexed audio layers atomically to an `.adecn` file for read-only `mmap` sharing.
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
+        let mut interner = LabelInterner::default();
+
+        let mut exact_sorted: Vec<ExactWriteEntry> = Vec::with_capacity(self.exact_sha256.len());
+        for (&digest, label) in &self.exact_sha256 {
+            exact_sorted.push(ExactWriteEntry {
+                digest,
+                label_id: interner.intern(label)?,
+            });
+        }
+        exact_sorted.sort_unstable_by_key(|entry| entry.digest);
+
+        let mut clips: Vec<ClipWriteEntry<'_>> = Vec::with_capacity(self.acoustic.len());
+        for clip in self.acoustic.clips() {
+            clips.push(ClipWriteEntry {
+                fingerprints: clip.fingerprints,
+                label_id: interner.intern(clip.label)?,
+            });
+        }
+
+        let (embedding_dim, vector_data, vector_label_ids) = match &self.vector {
+            Some(v) if !v.is_empty() => {
+                let mut lids = Vec::with_capacity(v.len());
+                for label in v.labels() {
+                    lids.push(interner.intern(label)?);
+                }
+                (v.dim() as u32, v.data(), lids)
+            }
+            _ => (0u32, &[][..], Vec::new()),
+        };
+
+        write_adecn_file(
+            path.as_ref(),
+            AudioWritePayload {
+                embedding_dim,
+                eval_audio_count: self.eval_audio_count,
+                exact_sorted: &exact_sorted,
+                clips: &clips,
+                vector_data,
+                vector_label_ids: &vector_label_ids,
+                labels: interner.into_labels(),
+            },
+        )
     }
 }

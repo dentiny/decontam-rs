@@ -10,7 +10,7 @@ pub mod index;
 pub mod phash;
 pub mod reader;
 pub mod vector;
-mod writer;
+pub(crate) mod writer;
 
 pub use config::{PhashConfig, VectorConfig, VisionConfig};
 pub use index::{

@@ -219,6 +219,13 @@ struct IndexedClip {
     fingerprints: Vec<u32>,
 }
 
+/// Borrowed view of one indexed acoustic clip (used when serializing `.adecn` files).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClipRef<'a> {
+    pub fingerprints: &'a [u32],
+    pub label: &'a str,
+}
+
 /// Shazam-style inverted acoustic fingerprint index with time-offset voting and
 /// sliding Hamming Bit-Error Rate (BER) verification.
 ///
@@ -245,6 +252,13 @@ impl AcousticFingerprintIndex {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.clips.is_empty()
+    }
+
+    pub(crate) fn clips(&self) -> impl Iterator<Item = ClipRef<'_>> {
+        self.clips.iter().map(|c| ClipRef {
+            fingerprints: c.fingerprints.as_slice(),
+            label: c.label.as_str(),
+        })
     }
 
     /// Insert a benchmark clip's precomputed acoustic sub-fingerprints.
