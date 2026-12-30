@@ -1,8 +1,12 @@
 use std::f64::consts::PI;
+use std::sync::Arc;
+use std::thread;
+
+use tempfile::tempdir;
 
 use decontam_rs::vision::{
-    EvalImage, GrayscaleImage, ImageSample, PhashConfig, VectorConfig, VisionConfig,
-    VisionDecontamIndex, VisionMatchReason,
+    EvalImage, GrayscaleImage, ImageSample, MmapVisionIndex, PhashConfig, VdecnReader,
+    VectorConfig, VisionConfig, VisionDecontamIndex, VisionMatchReason,
 };
 use decontam_rs::DecontamError;
 
@@ -165,5 +169,113 @@ fn rayon_vision_batch_screening_matches_sequential_and_rejects_bad_dims() {
     assert!(matches!(
         idx.screen(&bad),
         Err(DecontamError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn vdecn_save_and_mmap_reader_match_in_memory_and_enforce_fail_closed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vision.vdecn");
+
+    let cfg = VisionConfig {
+        check_exact_sha256: true,
+        phash: Some(PhashConfig {
+            max_hamming_distance: 4,
+        }),
+        vector: Some(VectorConfig {
+            cosine_threshold: 0.92,
+        }),
+    };
+    let mut mem = VisionDecontamIndex::new(cfg.clone(), Some(4)).unwrap();
+    mem.add_eval_image(&EvalImage {
+        label: "mmmu_val_001".to_owned(),
+        raw_bytes: Some(b"exact-bytes-001".to_vec()),
+        grayscale: Some(make_rich_gray(64, 64, 0)),
+        embedding: Some(vec![0.8, 0.6, 0.0, 0.0]),
+        ..Default::default()
+    })
+    .unwrap();
+    mem.add_eval_image(&EvalImage {
+        label: "mmmu_val_001".to_owned(), // repeated label verifies string interning dedup
+        raw_bytes: Some(b"exact-bytes-002".to_vec()),
+        embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+        ..Default::default()
+    })
+    .unwrap();
+    mem.save_to_path(&path).unwrap();
+
+    let mmap_idx = MmapVisionIndex::open(&path, cfg.clone()).unwrap();
+    assert_eq!(mmap_idx.index_sha256().len(), 64);
+    // Repeated label interned once
+    assert_eq!(mmap_idx.reader().metadata().labels, vec!["mmmu_val_001"]);
+    assert_eq!(mmap_idx.reader().metadata().eval_image_count, 2);
+
+    let probes = vec![
+        // Clean
+        ImageSample {
+            raw_bytes: Some(b"clean".to_vec()),
+            grayscale: Some(make_checker_gray(64, 64)),
+            embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+            ..Default::default()
+        },
+        // Layer 1 exact
+        ImageSample {
+            raw_bytes: Some(b"exact-bytes-001".to_vec()),
+            ..Default::default()
+        },
+        // Layer 2 pHash (resized + brighter)
+        ImageSample {
+            raw_bytes: Some(b"resized-bytes".to_vec()),
+            grayscale: Some(make_rich_gray(96, 96, 15)),
+            embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+            ..Default::default()
+        },
+        // Layer 3 semantic vector
+        ImageSample {
+            raw_bytes: Some(b"cropped-bytes".to_vec()),
+            grayscale: Some(make_checker_gray(64, 64)),
+            embedding: Some(vec![0.79, 0.61, 0.05, 0.0]),
+            ..Default::default()
+        },
+    ];
+
+    let mem_res = mem.screen_batch(&probes).unwrap();
+    let mmap_res = mmap_idx.screen_batch(&probes).unwrap();
+    assert_eq!(mem_res, mmap_res);
+
+    // Concurrent shared mmap across threads
+    let shared = Arc::new(mmap_idx);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&shared);
+        let p = path.clone();
+        let c = cfg.clone();
+        let probe = probes[3].clone();
+        handles.push(thread::spawn(move || {
+            let own = MmapVisionIndex::open(&p, c).unwrap();
+            assert!(s.screen(&probe).unwrap().contaminated);
+            assert!(own.screen(&probe).unwrap().contaminated);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Fail-closed on truncated and trailing-garbage .vdecn files
+    let raw = std::fs::read(&path).unwrap();
+    let trunc = dir.path().join("trunc.vdecn");
+    std::fs::write(&trunc, &raw[..raw.len() - 4]).unwrap();
+    assert!(matches!(
+        VdecnReader::open(&trunc),
+        Err(DecontamError::InvalidIndex { .. })
+    ));
+
+    let extra = dir.path().join("extra.vdecn");
+    let mut bad = raw;
+    bad.extend_from_slice(b"junk");
+    std::fs::write(&extra, &bad).unwrap();
+    assert!(matches!(
+        VdecnReader::open(&extra),
+        Err(DecontamError::InvalidIndex { .. })
     ));
 }
